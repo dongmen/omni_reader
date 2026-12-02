@@ -1,0 +1,201 @@
+"""OmniReader Lite - 全局常量定义
+
+路径策略（便携优先）：
+1. 优先在应用目录下创建 userdata/（便携模式，U盘可带走）
+2. 如果应用目录不可写（如 Program Files），自动回退到
+   %LOCALAPPDATA%/OmniReader Lite/userdata/
+"""
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _compute_app_dir() -> Path:
+    """计算应用根目录（便携模式）。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    else:
+        return Path(__file__).parent.parent
+
+
+def _compute_userdata_dir() -> Path:
+    """计算用户数据目录。
+
+    优先在应用目录下创建 userdata/（便携模式）。
+    如果应用目录不可写（如 D:\\Program Files），自动回退到
+    %LOCALAPPDATA%/OmniReader Lite/userdata/。
+    """
+    preferred = _compute_app_dir() / "userdata"
+
+    # 仅用 mkdir + 写入探针检测"应用目录是否可写"，以决定便携/回退。
+    # 注意：清理探针文件的 unlink 失败（如被安全删除 shim 拦截）不应被
+    # 误判为"目录不可写"，因此放到探测 try 之外单独吞掉（见 else 分支）。
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        test_file = preferred / ".write_test"
+        test_file.write_text("ok", encoding="utf-8")
+    except (PermissionError, OSError):
+        pass
+    else:
+        # 应用目录可写：使用便携模式。清理探针文件；
+        # 清理失败（如被安全删除 shim 拦截）不影响便携判定。
+        try:
+            test_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return preferred
+
+    # 应用目录不可写，回退到 %LOCALAPPDATA%
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if local_app:
+        fallback = Path(local_app) / "OmniReader Lite" / "userdata"
+    else:
+        # 极端情况：没有 LOCALAPPDATA 环境变量
+        fallback = Path.home() / ".omni_reader" / "userdata"
+
+    try:
+        fallback.mkdir(parents=True, exist_ok=True)
+    except (PermissionError, OSError):
+        # 最后的兜底：临时目录（比完全崩溃好）
+        fallback = Path(tempfile.gettempdir()) / "OmniReader Lite" / "userdata"
+        fallback.mkdir(parents=True, exist_ok=True)
+
+    return fallback
+
+
+# ============================================================
+# 路径常量（延迟计算，避免模块加载时立即创建目录）
+# ============================================================
+APP_DIR: Path = _compute_app_dir()
+USERDATA_DIR: Path = _compute_userdata_dir()
+BOOKS_DIR: Path = USERDATA_DIR / "books"
+CACHE_DIR: Path = USERDATA_DIR / "cache"
+
+# ============================================================
+# 字体常量
+# ============================================================
+DEFAULT_FONT_FAMILY: str = "Microsoft YaHei"
+DEFAULT_FONT_SIZE: int = 14
+FONT_SIZE_MIN: int = 10
+FONT_SIZE_MAX: int = 36
+
+# ============================================================
+# PDF 裁边缓存版本号
+# ============================================================
+# 每次裁边算法发生可能影响缓存值正确性的不兼容变更时，必须自增此值。
+# 旧版本 cache（无 version 字段或 version < 当前）将被 PdfRenderer 主动丢弃并重算，
+# 避免加载历史遗留的"旧算法结果"导致白边残留（如 66adb26 之前的 np.any 噪声陷阱）。
+#
+# 版本历史：
+# - v1: 早期 np.any(灰度<阈值) 算法，左/右缘孤立噪点会算成内容 → 大量 left=0
+# - v2: 66adb26 引入"内容密度阈值"，按非白像素数判定；本版本起要求缓存带版本字段
+CROP_CACHE_VERSION: int = 2
+
+# ============================================================
+# PDF 裁边常量
+# ============================================================
+CROP_WHITE_THRESHOLD: int = 240
+CROP_SAFETY_MARGIN: int = 2
+# 内容密度阈值：某边"非白像素数量"达到此比例（占该边长度的比例）才认定为内容。
+# 用于过滤左/右缘的孤立灰噪点（如书籍扫描页 p141 的 5 个孤立像素）。
+CROP_MIN_CONTENT_RATIO: float = 0.01
+# 内容像素绝对下限：防止在窄维度上阈值过小（如 height 很小导致 1% 不足 1 像素）。
+# 与 CROP_MIN_CONTENT_RATIO 取较大值作为最终判定阈值。
+CROP_MIN_CONTENT_PIXELS: int = 8
+CONTINUOUS_SEPARATOR_HEIGHT: int = 4
+
+# ============================================================
+# 扫描版/图片版 PDF 遮罩估算行高
+# ============================================================
+# 扫描版/图片版 PDF 无法提取文字行时，底部半行遮罩使用的默认估算行高（像素）
+# 普通 PDF 正文 12pt @ 96dpi 约 16px，考虑行距与常见排版，28px 是较稳健的默认
+# 估算；能盖住底部截断行即可，不要求精确。优先由 _estimate_scanned_pdf_line_height
+# 按可见页高度动态估算，此常量仅作为兜底默认值。
+DEFAULT_SCANNED_PDF_LINE_HEIGHT: int = 28
+
+# ============================================================
+# 缓存常量
+# ============================================================
+CACHE_MAX_SIZE_MB: int = 100
+CACHE_PRELOAD_PAGES: int = 3
+
+# ============================================================
+# 高亮颜色
+# ============================================================
+HIGHLIGHT_COLORS: dict[str, str] = {
+    "black": "#000000",
+    "yellow": "#FFF176",
+    "blue": "#64B5F6",
+    "green": "#81C784",
+    "red": "#E57373",
+}
+
+# 各标注工具的默认颜色（HIGHLIGHT_COLORS 键名）。
+# 划线默认黑色（钢笔感），高亮默认黄色（浅底不挡字）。
+ANNOTATION_DEFAULT_COLOR: dict[str, str] = {
+    "underline": "black",
+    "highlight": "yellow",
+}
+
+# ============================================================
+# 支持的文件格式
+# ============================================================
+SUPPORTED_FORMATS: dict[str, str] = {
+    ".pdf": "pdf",
+    ".epub": "epub",
+    ".md": "md",
+    ".mobi": "mobi",
+    ".azw3": "azw3",
+    ".azw": "azw3",
+    ".txt": "txt",
+}
+
+# ============================================================
+# 应用信息
+# ============================================================
+APP_NAME: str = "OmniReader Lite"
+APP_VERSION: str = "1.0.0"
+
+# ============================================================
+# 主题常量
+# ============================================================
+THEME_LIGHT: str = "light"
+THEME_DARK: str = "dark"
+THEME_SEPIA: str = "sepia"
+
+# ============================================================
+# 裁边模式（默认逐页裁边，每页独立去除白边）
+# ============================================================
+CROP_MODE_GLOBAL: str = "global"
+CROP_MODE_PER_PAGE: str = "per_page"
+DEFAULT_CROP_MODE: str = CROP_MODE_PER_PAGE
+
+# ============================================================
+# 阅读模式
+# ============================================================
+READ_MODE_SINGLE: str = "single"
+READ_MODE_CONTINUOUS: str = "continuous"
+
+# ============================================================
+# 缩放模式
+# ============================================================
+ZOOM_FIT_PAGE: str = "fit_page"       # 适合页面：整页缩放至视口内（宽高都适配）
+ZOOM_FIT_WIDTH: str = "fit_width"     # 适合宽度：页面宽度填满视口
+ZOOM_FIT_CONTENT: str = "fit_content" # 适合内容：裁边后内容宽度填满视口（比适合宽度更紧凑）
+ZOOM_CUSTOM: str = "custom"           # 自定义缩放比例
+
+# 预设缩放比例（自定义模式下的可选值）
+ZOOM_PRESETS: list[float] = [
+    0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00, 4.00,
+]
+
+# 默认缩放模式
+DEFAULT_ZOOM_MODE: str = ZOOM_FIT_CONTENT
+DEFAULT_ZOOM_SCALE: float = 1.0
+
+# ============================================================
+# 阅读历史
+# ============================================================
+MAX_HISTORY_ITEMS: int = 10

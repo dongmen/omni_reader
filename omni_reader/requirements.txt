@@ -1,0 +1,18 @@
+PyQt6==6.7.1
+PyQt6-Qt6==6.7.1
+PyQt6-sip==13.8.0
+pymupdf>=1.25.0
+ebooklib==0.18
+beautifulsoup4==4.12.3
+lxml==5.2.2
+numpy==1.26.4
+Pillow==10.4.0
+chardet==5.2.0
+# MOBI/AZW3 内嵌转换（GPL-3.0-only，导致项目整体采用 GPL-3.0）
+mobi==0.4.1
+# Python 3.13 已移除标准库 imghdr，mobi 依赖其 backport
+standard-imghdr
+# Markdown 渲染（实现 .md 支持：mistune 转 HTML + Pygments 代码高亮）
+mistune>=3.0
+pygments>=2.0
+pyinstaller==6.9.0

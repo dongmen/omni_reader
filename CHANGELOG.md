@@ -1,0 +1,130 @@
+# 变更记录
+
+> 版本 v1.3-dev | 更新 2026-12-02 | 状态 开发中
+
+本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+---
+
+## [Unreleased]
+
+### 新增
+
+- **扫描件文字加深（PDF，可调强度）**：针对扫描/复印后"纸发灰、墨发浅"的 PDF，按页自适应做 2%/98% 分位色阶拉伸（逐页独立统计，非全局参数），并把结果与恒等映射按用户强度混合。正常文字页（对比度已达标）与彩色页（黑色封面/图表，按预览色度判定）自动跳过；强度 0–100% 在设置中可调，默认关闭。灰度渲染 + Qt `Indexed8` 色彩表应用 LUT，完整链路约 +33ms/页（1200px 物理宽），入缓存后零成本。新增 `tests/test_pdf_enhance.py` 18 项，全量 459/459。
+
+### 修复
+
+- **PDF 裁边 A+B（边缘孤立噪点过滤 + 逐页/全局安全网）**：
+  - **A（实质修复）**：`_compute_page_crop` 的四边判定由 `np.any(灰度 < 阈值)` 改为"该边非白像素数达到最小内容阈值"才认定为内容（新增常量 `CROP_MIN_CONTENT_RATIO=0.01`、`CROP_MIN_CONTENT_PIXELS=8`）。过滤扫描页左/右缘的孤立灰噪点（如 p141 左缘 5px 噪点），避免白边裁不掉。实测真实书籍第 141 页 `crop_left` 由旧算法 `0` 变为新算法 `53`（pt），上/右/下三边不变、无副作用；p153/p209 同样修复，p161/p225/p105/p121 等白边回收更充分。
+  - **B（防御性安全网）**：`get_crop_rect` 逐页模式返回 `max(逐页裁边, 全局下界)`。当前全局裁边取各页 min（最保守），故对已知缓存页恒等；仅当页 key 不在 `_per_page_crop`（默认 `[0,0,0,0]`）时抬升到全局下界兜底。p141 的真实修复 100% 来自 A。
+  - 新增回归测试（`test_omni_reader.py`）：`test_compute_page_crop_filters_stray_left_noise`（过滤左缘噪点）、`test_get_crop_rect_per_page_safety_net`（安全网）、`test_crop_content_density_constants`（常量合理）、`test_compute_page_crop_threshold_axis_orientation`（守护阈值轴向 width/height 不互换）。变异测试确认上述测试可有效拦截对应回归。原生 `pytest` **181 passed**。
+  - 已知低危项已加固（A+B 同源提交 `66adb26`）：`get_crop_rect` 逐页分支原索引 `glob[i]`，若裁边缓存 JSON 被截断至不足 4 元素会 `IndexError`。已改为 `glob = (list(self._global_crop) + [0, 0, 0, 0])[:4]` 先补齐长度再索引，对合法 4 元素全局裁边零行为变化，仅防护损坏缓存导致的崩溃。
+
+- **末行/翻页半行修复**：
+  - 文字型 PDF 行表携带**真实文字底**——`PdfRenderer` 新增 `get_page_line_spans(page)` 返回每行 `(rel_top, rel_bottom)`（用 bbox 真实底 `y1`），`get_page_line_tops` 改为薄封装保持 `list[float]` 契约；`_rebuild_pdf_lines` 删除"末行底 = 页底"特例，所有行（含末行）均用真实文字底。修复底部半行遮罩**误遮已完整末行**的问题。
+  - 扫描版/无文字 PDF 翻页（next/prev）后视口顶对齐**估算行网格**（`_snap_scanned_top_to_line`，倒退 0~1 行），确保下一页/上一页**首行完整**（用户要求：允许底部露半行，但首行绝不能仍是半行）。
+  - EPUB/TXT 已通过 `_snap_scroll_to_line` 保证首行完整，本次未改动。
+  - 新增/更新回归测试（`test_page_turn_consistency.py`），原生 `pytest` **177 passed**。
+
+### 待开发
+
+- 批注导出（Markdown / TXT）
+- 双页并排模式
+- 鼠标滚轮速度设置
+- 触屏手势翻页
+
+---
+
+## [1.2.0] - 2026-07-31
+
+### 修复
+
+- **INC-01**：清除已删除的翻页重叠比例死代码常量 `PAGE_TURN_OVERLAP`，消除残留。
+- **INC-02**：PDF 底部半行遮罩颜色改为跟随主题背景色（`get_reader_background_color(theme, for_text=False)`），深色/护眼模式下不再显示白条。
+- **INC-03**：`progress_store` 中已删除的 `crop_cache` 模板字段清除，裁边缓存独立落盘至 `userdata/cache/pdf/{sha256}_crop.json`。
+- **INC-10**：裁边模式切换后经单一信号路径（`crop_completed → _on_crop_completed`）触发重布局，消除重复布局问题。
+- **INC-11**：EPUB/TXT 文本模式底部半行遮罩已实现（`_update_text_line_mask`），遮罩颜色跟随主题文本区背景色（`for_text=True`），与 PDF 模式体验一致。
+- **健壮性修复（`constants.py`）**：`::_compute_userdata_dir` 收紧异常捕获范围——仅当便携模式写权限探测（mkdir + write_text）失败才回退 `%LOCALAPPDATA%`；清理探针的 `unlink` 失败不再被误判为"目录不可写"，避免被安全删除拦截器误触发回退、导致 `USERDATA_DIR` 跑到 AppData（`test_userdata_under_app_dir` / `test_constants_paths_under_app_dir` 原生全绿）。
+- **QA-1（测试代码修复）**：修正 `test_epub_renderer_html_safety` 陈旧断言（`decompose` → `re.sub`），与重构后的 EPUB 安全过滤实现对齐；源码移除 `<script>` 行为不变。
+
+### 新增
+
+- **扫描版 PDF 连续跨页翻页**：无可提取文字行的扫描版 PDF（`_pdf_lines` 为空）改为按视口高度连续跨页滚动，不截断于页底。
+- **扫描版 PDF 底部半行遮罩**：使用估算行高（`_estimate_scanned_pdf_line_height`：优先按可见页高度/40 估算，回退 `DEFAULT_SCANNED_PDF_LINE_HEIGHT=28`，夹在 [16,40] 区间）计算视口底部不足一行的部分并以遮罩盖住。
+- **NF-16 底部遮罩与画布背景跟随主题**：PDF 画布（QGraphicsView）背景跟随主题（INC-12），与遮罩取同一套颜色源，无色差 bar。
+- **NF-17 扫描版 PDF 连续跨页翻页与底部遮罩**：新增非功能需求，覆盖扫描版 PDF 翻页与遮罩体验。
+- 新增 `README.md`（仓库根唯一入口）。
+- 新增 `CHANGELOG.md`（版本变更记录）。
+- 新增 `LICENSE`（MIT 开源许可证）。
+
+### 变更
+
+- **INC-12**：PDF 画布（QGraphicsView）背景跟随主题，深色/护眼模式下画布不再显示固定的灰色背景。
+- **文档规范化**：PRD/TDD 更新至 v1.2，ARCHITECTURE 更新至 v1.1（高层系统总览）；统一文档版本头格式、术语表、交叉引用相对路径。
+
+### 移除
+
+- 删除独立的 `.mermaid` 文件，图表内嵌至对应文档。
+- 删除过期交付总结 `omni_reader/overview.md`（内容已并入 README，产物名更正为 `OmniReader`）。
+- 清理垃圾文件 `omni_reader/_delete_nul.py`（删除 `nul` 的尝试脚本）。注：`omni_reader/nul`（102 字节，Windows 保留设备名）在本环境操作系统级不可删除，已被 `.gitignore` 排除、无害；如需清除请于正常 Windows 环境下手动删除或重启后删除。
+
+---
+
+## [1.1.0] - 2026-07-20
+
+### 修复
+
+- **BUG-1**（P1）：`pdf_renderer.py` 缺少 `QObject` 导入，导致 PDF 渲染器无法实例化。
+- **BUG-2**（P1）：`txt_renderer.py` 使用 `QSize` 而非 `QSizeF`，导致 TXT 页面尺寸计算错误。
+- **BUG-3**（P2）：`pymupdf` 版本不兼容 Python 3.13，升级至兼容版本。
+
+### 新增
+
+- 应用图标（`assets/icon.ico`）及图标生成脚本（`tools/gen_icon.py`）。
+- `build.bat` 打包脚本，封装 PyInstaller 构建命令。
+- `start.bat` 启动脚本。
+- 单实例互斥锁（`Global\OmniReaderLite_SingleInstance`），防止多开。
+- 全局异常捕获钩子（`sys.excepthook` + Windows MessageBox），运行时异常弹窗而非闪退。
+
+### 变更
+
+- HiDPI 缩放策略设为 `PassThrough`，高分辨率下文字更清晰。
+- PDF 裁边默认模式改为逐页独立裁边（`CROP_MODE_PER_PAGE`）。
+
+---
+
+## [1.0.0] - 2026-06-02
+
+### 新增
+
+- **P0-01 多格式解析**：支持 EPUB / PDF / MOBI / AZW3 / TXT 打开与渲染。
+- **P0-02 PDF 自适应裁边排版**：自动检测页面白边，裁剪后内容区域填满阅读窗口。
+- **P0-03 PDF 连续滚动模式**：裁边后上下页垂直连续排列，页间 4px 灰色分隔线。
+- **P0-03a PDF 整行连续翻页**：文字版 PDF 按完整文字行翻页，底部半行以遮罩隐藏。
+- **P0-04 阅读进度记忆**：每本书记录最后阅读位置，下次打开自动跳转。
+- **P0-05 键盘翻页**：Space / PageDown / PageUp / ↑ / ↓ 统一路由到翻页。
+- **P0-06 便携绿色运行**：不写注册表，所有数据存于程序目录。
+- **P0-07 Windows 10/11 兼容**：支持 Win10 1903+ 及 Win11，含受保护目录路径降级。
+- **P0-08 HiDPI 清晰渲染**：devicePixelRatio 感知渲染 + 1.5x 超采样。
+- **P1-01 自定义字体**：系统字体扫描 + 手动导入 .ttf/.otf。
+- **P1-02 字号调节**：JumpSlider 滑块 10–36pt，点击即跳。
+- **P1-03 书签管理**：添加/删除/重命名书签，导航栏列出全部书签。
+- **P1-04 批注与高亮划线**：高亮四色可选（黄/蓝/绿/红），批注文字持久化。
+- **P1-05 导航栏**：目录树 + 书签列表两个 Tab。
+- **P1-06 侧栏全文搜索**：后台线程搜索，结果含页码 + 上下文高亮。
+- **P1-07 EPUB 全书连续阅读**：全书 HTML 一次加载，章间无缝连续滚动。
+- **P1-08 多种缩放模式**：适合页面 / 适合宽度 / 适合内容 / 自定义百分比。
+- **P1-09 PDF 裁边模式可选**：逐页独立裁边 vs 全书统一裁边（取内容并集）。
+- **P1-10 三种主题**：浅色（light）/ 深色（dark）/ 护眼（sepia）。
+- **P1-11 阅读历史**：最近 10 本书，一键重新打开。
+- **NF-01 ~ NF-15**：便携路径降级、EPUB spine 顺序、SVG 兼容、图片路径修正、字体 CSS 优先级、TXT 编码检测、亚像素对齐、全局异常捕获、整行翻页行对齐、滑块点击即跳、懒渲染视口缓冲、裁边结果缓存、裁边阈值固化、全书统一裁边取并集、裁边后台线程计算。
+- 项目初始源码（27 个 .py 源文件 + 3 个测试文件 + 图标工具）。
+- `requirements.txt` 依赖声明。
+- `build.spec` PyInstaller 打包配置。
+
+---
+
+[Unreleased]: #
+[1.2.0]: #120---2026-07-31
+[1.1.0]: #110---2026-07-20
+[1.0.0]: #100---2026-06-02
