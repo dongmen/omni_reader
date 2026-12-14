@@ -7,8 +7,10 @@
     → qimage_to_gray_array 里 constBits() 为 None → .asstring() → AttributeError
 
 覆盖点：
-1. 空白页 + 右缘竖线：护栏必须把退化横向裁边清零（不再产生 8pt 残条）；
-2. 正常文字页：裁边结果与护栏前完全一致（不误伤正常页）；
+1. 空白页 + 右缘竖线：护栏必须把退化**横向**裁边清零（不再产生 8pt 残条）；
+2. 正常文字页：裁边结果与护栏前完全一致（不误伤）；
+2b. "正文只占中上部、下方大片空白"的页面：**纵向**裁边必须保留（keep_h < 0.3
+    也不得清零）—— 纵向裁边不会放大渲染缩放，与崩溃无因果关系；
 3. ``qimage_to_gray_array(QImage())`` 返回空数组且不抛异常；
 4. 退化裁边（monkeypatch get_crop_rect）下 render_page 仍返回非空 pixmap，
    且像素数不超过 MAX_RENDER_PIXELS；
@@ -35,7 +37,7 @@ PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.constants import (  # noqa: E402
-    CROP_MIN_KEEP_RATIO,
+    CROP_MIN_KEEP_WIDTH_RATIO,
     MAX_RENDER_PIXELS,
     MAX_RENDER_HEIGHT_PX,
 )
@@ -97,6 +99,26 @@ def _make_text_pdf(path: Path) -> str:
     return out
 
 
+def _make_top_heavy_pdf(path: Path) -> str:
+    """正文只占中上部、下方大段空白的页面（复刻 p4/p106/p157/p187 的形态）。
+
+    内容块 rows 20~49（页面高 200），keep_h ≈ 0.26 < 0.3，但 keep_w ≈ 0.75。
+    纵向裁边（裁掉下方 148pt 空白）必须保留：它不参与 zoom 放大，
+    裁掉后正文可视放大约 1.27 倍、滚动量显著减少。
+    """
+    doc = fitz.open()
+    page = doc.new_page(width=_PAGE_W, height=_PAGE_H)
+    page.draw_rect(
+        fitz.Rect(40, 20, 260, 50),
+        color=None,
+        fill=(0, 0, 0),
+    )
+    out = str(path / "top_heavy.pdf")
+    doc.save(out)
+    doc.close()
+    return out
+
+
 def _renderer(path: str, strength: int = 0) -> PdfRenderer:
     """构造一个直接挂上已打开文档的 PdfRenderer（绕过 UI 装配）。"""
     r = PdfRenderer()
@@ -132,16 +154,16 @@ class TestCropSanityGuard:
         doc = fitz.open(path)
         worker = CropWorker(path, doc.page_count)
 
-        original = pdf_renderer_module.CROP_MIN_KEEP_RATIO
-        pdf_renderer_module.CROP_MIN_KEEP_RATIO = -1.0  # 关闭护栏
+        original = pdf_renderer_module.CROP_MIN_KEEP_WIDTH_RATIO
+        pdf_renderer_module.CROP_MIN_KEEP_WIDTH_RATIO = -1.0  # 关闭护栏
         try:
             left, _top, right, _bottom = worker._compute_page_crop(doc[0])
         finally:
-            pdf_renderer_module.CROP_MIN_KEEP_RATIO = original
+            pdf_renderer_module.CROP_MIN_KEEP_WIDTH_RATIO = original
         doc.close()
 
         keep_ratio = (_PAGE_W - left - right) / _PAGE_W
-        assert keep_ratio < CROP_MIN_KEEP_RATIO, (
+        assert keep_ratio < CROP_MIN_KEEP_WIDTH_RATIO, (
             f"合成页未覆盖退化场景：keep_ratio={keep_ratio:.3f}"
         )
         assert left > 0, f"预期左缘被误判为大裁边，实际 left={left}"
@@ -155,7 +177,7 @@ class TestCropSanityGuard:
         guarded = worker._compute_page_crop(doc[0])
 
         monkeypatch.setattr(
-            pdf_renderer_module, "CROP_MIN_KEEP_RATIO", -1.0
+            pdf_renderer_module, "CROP_MIN_KEEP_WIDTH_RATIO", -1.0
         )
         unguarded = worker._compute_page_crop(doc[0])
         doc.close()
@@ -166,7 +188,35 @@ class TestCropSanityGuard:
         # 正常页应真的裁掉两侧白边（否则本用例无意义）
         assert guarded[0] > 0 and guarded[2] > 0
         keep_ratio = (_PAGE_W - guarded[0] - guarded[2]) / _PAGE_W
-        assert keep_ratio >= CROP_MIN_KEEP_RATIO
+        assert keep_ratio >= CROP_MIN_KEEP_WIDTH_RATIO
+
+    def test_vertical_crop_kept_when_bottom_mostly_blank(self, tmp_path):
+        """纵向裁边不得被护栏清零（护栏只作用于宽度轴）。
+
+        "正文只占中上部、下方大片空白"的页面 keep_h 本就小于 0.3，
+        但纵向裁边不会放大渲染缩放（zoom 只由宽度决定），必须保留，
+        否则正文退回整页显示、屏幕 78%~89% 是空白（p4/p106/p157/p187 回归点）。
+        """
+        path = _make_top_heavy_pdf(tmp_path)
+        doc = fitz.open(path)
+        worker = CropWorker(path, doc.page_count)
+        crop_left, crop_top, crop_right, crop_bottom = worker._compute_page_crop(
+            doc[0]
+        )
+        doc.close()
+
+        keep_h = (_PAGE_H - crop_top - crop_bottom) / _PAGE_H
+        keep_w = (_PAGE_W - crop_left - crop_right) / _PAGE_W
+
+        assert keep_h < CROP_MIN_KEEP_WIDTH_RATIO, (
+            f"合成页未覆盖纵向退化场景：keep_h={keep_h:.3f}"
+        )
+        assert crop_bottom > 0, (
+            f"纵向裁边被护栏误清零：crop_bottom={crop_bottom}"
+        )
+        # 横向保持率正常，本页横向裁边照常生效（对照组）
+        assert keep_w >= CROP_MIN_KEEP_WIDTH_RATIO
+        assert crop_left > 0 and crop_right > 0
 
 
 # ============================================================

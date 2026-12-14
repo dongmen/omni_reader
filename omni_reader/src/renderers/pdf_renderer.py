@@ -25,7 +25,7 @@ from src.constants import (
     CROP_SAFETY_MARGIN,
     CROP_MIN_CONTENT_RATIO,
     CROP_MIN_CONTENT_PIXELS,
-    CROP_MIN_KEEP_RATIO,
+    CROP_MIN_KEEP_WIDTH_RATIO,
     CROP_CACHE_VERSION,
     MAX_RENDER_HEIGHT_PX,
     MAX_RENDER_PIXELS,
@@ -234,23 +234,23 @@ class CropWorker(QThread):
         crop_right = int((width - right) * page_rect.width / width) if width > 0 else 0
         crop_bottom = int((height - bottom) * page_rect.height / height) if height > 0 else 0
 
-        # 裁边合理性护栏（INC-29）：真实内容区不可能窄于页面 30%。
+        # 裁边合理性护栏（INC-29，**仅宽度轴**）：真实内容区不可能窄于页面 30%。
         # 反例："地缘看世界.pdf" p96（1812×2697pt）几乎空白，但右缘有一条纵向线段，
         # 其非白像素数达到 min_content_col 被认定为"内容"，算出的 crop 使内容区只剩
         # 8pt 宽（保持率 0.004）；随后 _render_single_page 的 zoom = 1800/8 = 225，
         # get_pixmap 申请 1.09GB 位图 → 分配失败返回 null QImage → 渲染崩溃。
-        # 保持率低于阈值说明扫描被噪点/边缘伪影骗过（或页面本就基本空白），此时整页
-        # 显示才是正确行为，故该方向裁边整体放弃。
+        # 宽度保持率低于阈值说明扫描被噪点/边缘伪影骗过（或页面本就基本空白），此时
+        # 整页显示才是正确行为，故放弃横向裁边。
+        #
+        # 高度轴刻意不加护栏：渲染缩放 zoom = render_width / clip.width 只由宽度决定，
+        # 纵向裁得再窄也不会放大位图（clip.height × zoom 反而更小），与本次崩溃无因果；
+        # 加护栏只会误伤"正文只占中上部、下方大片空白"的正常页（p4/p106/p157/p187，
+        # 原 keep_h 0.115~0.221），把本可放大约 1.27 倍的正文退回整页显示。
         if page_rect.width > 0:
             keep_w = (page_rect.width - crop_left - crop_right) / page_rect.width
-            if keep_w < CROP_MIN_KEEP_RATIO:
+            if keep_w < CROP_MIN_KEEP_WIDTH_RATIO:
                 crop_left = 0
                 crop_right = 0
-        if page_rect.height > 0:
-            keep_h = (page_rect.height - crop_top - crop_bottom) / page_rect.height
-            if keep_h < CROP_MIN_KEEP_RATIO:
-                crop_top = 0
-                crop_bottom = 0
 
         return (crop_left, crop_top, crop_right, crop_bottom)
 

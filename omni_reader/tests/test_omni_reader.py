@@ -737,7 +737,7 @@ class TestPdfRenderer:
         from src.renderers import pdf_renderer as _pdf_renderer
         from src.renderers.pdf_renderer import CropWorker
 
-        monkeypatch.setattr(_pdf_renderer, "CROP_MIN_KEEP_RATIO", 0.0)
+        monkeypatch.setattr(_pdf_renderer, "CROP_MIN_KEEP_WIDTH_RATIO", 0.0)
 
         worker = CropWorker("dummy.pdf", 1)
 
@@ -799,7 +799,7 @@ class TestPdfRenderer:
         from src.renderers import pdf_renderer as _pdf_renderer
         from src.renderers.pdf_renderer import CropWorker
 
-        monkeypatch.setattr(_pdf_renderer, "CROP_MIN_KEEP_RATIO", 0.0)
+        monkeypatch.setattr(_pdf_renderer, "CROP_MIN_KEEP_WIDTH_RATIO", 0.0)
 
         worker = CropWorker("dummy.pdf", 1)
 
