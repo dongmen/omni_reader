@@ -25,7 +25,10 @@ from src.constants import (
     CROP_SAFETY_MARGIN,
     CROP_MIN_CONTENT_RATIO,
     CROP_MIN_CONTENT_PIXELS,
+    CROP_MIN_KEEP_RATIO,
     CROP_CACHE_VERSION,
+    MAX_RENDER_HEIGHT_PX,
+    MAX_RENDER_PIXELS,
     CONTINUOUS_SEPARATOR_HEIGHT,
     CACHE_PRELOAD_PAGES,
     CROP_MODE_GLOBAL,
@@ -230,6 +233,24 @@ class CropWorker(QThread):
         crop_top = int(top * page_rect.height / height) if height > 0 else 0
         crop_right = int((width - right) * page_rect.width / width) if width > 0 else 0
         crop_bottom = int((height - bottom) * page_rect.height / height) if height > 0 else 0
+
+        # 裁边合理性护栏（INC-29）：真实内容区不可能窄于页面 30%。
+        # 反例："地缘看世界.pdf" p96（1812×2697pt）几乎空白，但右缘有一条纵向线段，
+        # 其非白像素数达到 min_content_col 被认定为"内容"，算出的 crop 使内容区只剩
+        # 8pt 宽（保持率 0.004）；随后 _render_single_page 的 zoom = 1800/8 = 225，
+        # get_pixmap 申请 1.09GB 位图 → 分配失败返回 null QImage → 渲染崩溃。
+        # 保持率低于阈值说明扫描被噪点/边缘伪影骗过（或页面本就基本空白），此时整页
+        # 显示才是正确行为，故该方向裁边整体放弃。
+        if page_rect.width > 0:
+            keep_w = (page_rect.width - crop_left - crop_right) / page_rect.width
+            if keep_w < CROP_MIN_KEEP_RATIO:
+                crop_left = 0
+                crop_right = 0
+        if page_rect.height > 0:
+            keep_h = (page_rect.height - crop_top - crop_bottom) / page_rect.height
+            if keep_h < CROP_MIN_KEEP_RATIO:
+                crop_top = 0
+                crop_bottom = 0
 
         return (crop_left, crop_top, crop_right, crop_bottom)
 
@@ -690,6 +711,27 @@ class PdfRenderer(BaseRenderer):
         zoom = render_width / clip_rect.width if clip_rect.width > 0 else 1.0
         mat = fitz.Matrix(zoom, zoom)
 
+        # 渲染像素硬上限（防御退化裁边，INC-29）：
+        # clip_rect 过窄（如只剩 8pt 宽的残条）时 zoom 会被放大数百倍，
+        # get_pixmap 会申请 GB 级位图 → 分配失败返回 null QImage →
+        # qimage_to_gray_array 取像素缓冲时抛 AttributeError。
+        # 超限即放弃该页裁边、按整页尺寸重算 zoom，确保不会申请超大位图。
+        est_height_px = clip_rect.height * zoom
+        est_pixels = clip_rect.width * zoom * est_height_px
+        if est_height_px > MAX_RENDER_HEIGHT_PX or est_pixels > MAX_RENDER_PIXELS:
+            logger.warning(
+                "裁边区域渲染尺寸超上限，放弃该页裁边（page=%d，clip=%s，"
+                "预计 %.0f×%.0f px = %.2f MPx）",
+                page,
+                clip_rect,
+                clip_rect.width * zoom,
+                est_height_px,
+                est_pixels / 1_000_000,
+            )
+            clip_rect = page_rect
+            zoom = render_width / clip_rect.width if clip_rect.width > 0 else 1.0
+            mat = fitz.Matrix(zoom, zoom)
+
         # 渲染（使用抗锯齿获得清晰文字）
         # 开启"扫描件文字加深"时：彩色页走普通 RGB 路径；其余页渲染灰度，
         # 在全分辨率上统计对比度后再决定是否做自适应色阶（灰度渲染比 RGB 快约
@@ -727,14 +769,27 @@ class PdfRenderer(BaseRenderer):
                 )
                 gray = gray.convertToFormat(QImage.Format.Format_Grayscale8)
 
-            lut = compute_enhance_lut(
-                qimage_to_gray_array(gray), self._enhance_strength
+            # 空图兜底（INC-29）：超大位图分配失败时 Qt 返回 null QImage，此时
+            # 取像素缓冲会崩（constBits() 为 None → asstring 抛 AttributeError）。
+            # 直接放弃本次增强，落到下方普通 RGB 渲染路径，绝不抛异常。
+            gray_array = (
+                qimage_to_gray_array(gray)
+                if (not gray.isNull() and gray.width() > 0 and gray.height() > 0)
+                else np.zeros((0, 0), dtype=np.uint8)
             )
-            if lut is not None:
-                return QPixmap.fromImage(apply_lut_to_qimage(gray, lut))
-            # 预览判定为需要增强、但整页统计后不再满足（罕见）：退回灰度原图
-            return QPixmap.fromImage(
-                gray.convertToFormat(QImage.Format.Format_RGB888)
+            if gray_array.size > 0:
+                lut = compute_enhance_lut(gray_array, self._enhance_strength)
+                if lut is not None:
+                    return QPixmap.fromImage(apply_lut_to_qimage(gray, lut))
+                # 预览判定为需要增强、但整页统计后不再满足（罕见）：退回灰度原图
+                return QPixmap.fromImage(
+                    gray.convertToFormat(QImage.Format.Format_RGB888)
+                )
+            logger.warning(
+                "页面灰度位图为空（渲染位图分配失败），退回普通 RGB 渲染"
+                "（page=%d，clip=%s）",
+                page,
+                clip_rect,
             )
 
         pix = pdf_page.get_pixmap(

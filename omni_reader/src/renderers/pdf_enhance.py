@@ -138,12 +138,25 @@ def apply_lut_to_qimage(gray_image: QImage, lut: np.ndarray) -> QImage:
 
 
 def qimage_to_gray_array(image: QImage) -> np.ndarray:
-    """把 ``Format_Grayscale8`` 的 QImage 转为连续 numpy 数组（拷贝）。"""
+    """把 ``Format_Grayscale8`` 的 QImage 转为连续 numpy 数组（拷贝）。
+
+    空图 / null 图（例如超大位图分配失败后 Qt 返回的 ``QImage()``）没有像素缓冲，
+    ``constBits()`` 为 ``None``、``sizeInBytes()`` 为 0，直接 ``asstring()`` 会抛
+    ``AttributeError: 'NoneType' object has no attribute 'asstring'``（INC-29 崩溃点）。
+    这类输入统一返回形状 ``(0, 0)`` 的空 uint8 数组，由调用方安全跳过增强
+    （``compute_enhance_lut`` 已内置空数组判断，返回 ``None``）。
+    """
     img = image
+    if img.isNull() or img.width() <= 0 or img.height() <= 0:
+        return np.zeros((0, 0), dtype=np.uint8)
     if img.format() != QImage.Format.Format_Grayscale8:
         img = img.convertToFormat(QImage.Format.Format_Grayscale8)
     h, w = img.height(), img.width()
     stride = img.bytesPerLine()
-    buf = img.constBits().asstring(img.sizeInBytes())
+    size = img.sizeInBytes()
+    bits = img.constBits()
+    if h <= 0 or w <= 0 or bits is None or size <= 0 or stride <= 0:
+        return np.zeros((0, 0), dtype=np.uint8)
+    buf = bits.asstring(size)
     arr = np.frombuffer(buf, dtype=np.uint8).reshape(h, stride)[:, :w]
     return np.ascontiguousarray(arr)

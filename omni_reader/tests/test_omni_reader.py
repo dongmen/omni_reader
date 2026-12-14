@@ -722,16 +722,22 @@ class TestPdfRenderer:
         result = CropWorker._compute_global_crop(None, data)
         assert result == [5, 10, 20, 35], f"全局裁边应取各页最小值，实际: {result}"
 
-    def test_compute_page_crop_filters_stray_left_noise(self):
+    def test_compute_page_crop_filters_stray_left_noise(self, monkeypatch):
         """修复 A：左侧孤立灰噪点不应被误判为内容（crop_left 应 > 0）。
 
         模拟书籍扫描页 p141（430×626 像素）：左缘 col1 有 5 个孤立灰噪点，
         正文起始列约 55。旧算法用 np.any 会把 5px 噪点判为内容导致左侧白边裁不掉；
         新算法用内容密度阈值（min_content_col=8）过滤 5px 噪点。
+
+        注：本用例只验证"内容密度阈值"层，合成页的内容只占页面一小块（真实页面
+        不会如此），会被 INC-29 的裁边合理性护栏整段丢弃，故先关闭护栏再测。
         """
         import numpy as np
         import fitz
+        from src.renderers import pdf_renderer as _pdf_renderer
         from src.renderers.pdf_renderer import CropWorker
+
+        monkeypatch.setattr(_pdf_renderer, "CROP_MIN_KEEP_RATIO", 0.0)
 
         worker = CropWorker("dummy.pdf", 1)
 
@@ -770,7 +776,7 @@ class TestPdfRenderer:
         crop_left_white, _, _, _ = worker._compute_page_crop(mock_white)
         assert crop_left_white == 0, f"全白页 crop_left 应=0，实际={crop_left_white}"
 
-    def test_compute_page_crop_threshold_axis_orientation(self):
+    def test_compute_page_crop_threshold_axis_orientation(self, monkeypatch):
         """修复 A：内容密度阈值的轴向不可互换（左/右基于 height，上/下基于 width）。
 
         QA 变异测试发现：若把 min_content_row / min_content_col 的 width / height
@@ -784,10 +790,16 @@ class TestPdfRenderer:
         - 正确轴向：每列 12 个非白 >= 8  → 左/右识别到内容（crop_left > 0）
                     每行 11 个非白 <  20 → 上/下视为噪点（crop_top == 0）
         - 互换轴向：每列 12 < 20 → crop_left == 0；每行 11 >= 8 → crop_top > 0
+
+        注：内容块只占页面中间一小块，会被 INC-29 裁边合理性护栏整段丢弃，
+        故先关闭护栏，专测密度阈值的轴向。
         """
         import numpy as np
         import fitz
+        from src.renderers import pdf_renderer as _pdf_renderer
         from src.renderers.pdf_renderer import CropWorker
+
+        monkeypatch.setattr(_pdf_renderer, "CROP_MIN_KEEP_RATIO", 0.0)
 
         worker = CropWorker("dummy.pdf", 1)
 

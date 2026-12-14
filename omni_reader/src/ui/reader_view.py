@@ -8,6 +8,7 @@
 - 窗口 resize 自动重排
 """
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -48,6 +49,8 @@ TEXT_MODE_RENDERERS = (EpubRenderer, TxtRenderer, MarkdownRenderer)
 # 全文一次性渲染（get_full_book_html + setHtml）的渲染器集合。
 # Markdown 复用与 EPUB 完全相同的全文显示路径。
 FULL_HTML_RENDERERS = (EpubRenderer, MarkdownRenderer)
+
+logger = logging.getLogger(__name__)
 
 
 class ReaderView(QWidget):
@@ -1445,7 +1448,18 @@ class ReaderView(QWidget):
                 continue
 
             layout = self._page_layouts[page_num]
-            pixmap = self._renderer.render_page(page_num, render_width, dpr)
+            try:
+                pixmap = self._renderer.render_page(page_num, render_width, dpr)
+            except Exception as exc:
+                # 单页异常隔离（INC-29）：单页渲染失败（如退化裁边触发位图分配
+                # 失败）不得中断整个滚动渲染循环，跳过该页并记录，其余页照常渲染。
+                logger.warning(
+                    "页面渲染失败，已跳过（page=%d）：%s: %s",
+                    page_num + 1,
+                    type(exc).__name__,
+                    exc,
+                )
+                continue
 
             if pixmap.isNull():
                 continue
