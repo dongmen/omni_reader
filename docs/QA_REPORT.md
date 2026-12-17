@@ -35,7 +35,8 @@
 | 裁边异常处理（`test_crop_worker_error_handling.py`，INC-25） | 5 | 5 | 0 | PASS |
 | settle-snap 取消（`test_settle_snap_cancel.py`，INC-26） | 4 | 4 | 0 | PASS |
 | 混合 PDF 底部遮罩（`test_mixed_pdf_mask.py`，INC-18） | 7 | 7 | 0 | PASS |
-| **总计** | **459** | **459** | **0** | PASS |
+| 裁边护栏与渲染防护（`test_crop_sanity_and_render_guard.py`，INC-29） | 9 | 9 | 0 | PASS |
+| **总计** | **468** | **468** | **0** | PASS |
 
 全部 272 项测试通过。2026-08-26 起随标注功能（标注模式 + 双渲染路径 + 标注列表/导出）与竖屏适配（工具条「⋯」溢出折叠、标注工具条内部横向滚动）新增 `test_annotation_ui` / `test_annotation_text` / `test_annotation_exporter` / `test_annotation_store` / `test_toolbar_overflow` / `test_annotation_toolbar_scroll` / `test_pdf_lines_lazy` 共 73 项；另 `test_omni_reader` 与 `test_page_turn_consistency` 各增 4/1 项；全套 263/263 通过。2026-08-21 起新增/扩展用例：A+B 裁边修复新增 `test_compute_page_crop_filters_stray_left_noise` / `test_get_crop_rect_per_page_safety_net` / `test_crop_content_density_constants` 及 QA 补充的 `test_compute_page_crop_threshold_axis_orientation`（4 项，落 `test_omni_reader.py`）；半行修复 (`8c820a9`) 新增 `TestLastLineNotOverHidden` / `TestScannedNextPageSnap`（2 项，落 `test_page_turn_consistency.py`）。2026-08-24 进一步扩展（`1aa4bf5`，真实使用场景）：新增 `TestHalfLineFreeScrollFixes` 4 项——`test_free_scroll_settle_snaps_to_line`（自由滚动停止后 settle-snap 对齐）、`test_snap_scanned_top_anchored_to_page`（扫描版按当前页顶锚定）、`test_mixed_doc_next_page_uses_scanned_path`（混合文档停在扫描页走扫描路径）、`test_free_scroll_settle_text_mode_snaps_up`（文字模式向上 snap）；并调整 `test_next_on_last_page_goes_to_maximum` 落点 1504→1496（`next_page` 按当前页分支后扫描版走页顶网格）。**2026-08-28 扫描版行高修复迭代**：新增 `tests/test_scanned_line_detection.py`（11 项）——自相关基频检测在 dpr=1/2 下对 16/20/24/28pt 场景行距精确反推、估算优先真实行高、`next_page` 首行对齐；并实证发现并修复两个残留缺陷：**INC-16（缓存污染）**——锚定页未渲染时借用他页行高写入锚定页缓存，混合行高文档首行对齐永久错（实证：页0=20/页1=40，页1 渲染后仍返回 20）；**INC-17（谐波/紧排误判）**——自相关取全局最大峰 + 搜索下界过高，紧排场景行高成倍高估（实证：10px/dpr=2 旧实现检测 60，应为 10）。两缺陷均已修复并补回归测试（`test_estimate_cache_not_poisoned_by_other_page` / `test_detect_tight_lines_not_harmonic`）。**2026-08-31 EPUB 精确翻页（INC-19）**：EPUB 的 ←/→ 整页翻动由「整屏滚动 + snap 倒退」改为**精确前进**（`_text_precise_forward_top` / `_text_precise_backward_top`，对齐真实视觉行行顶、单次 `setValue` 不倒退、与上一屏零重叠），消除用户实测的「倒退一行」重叠加；文本底部遮罩同步由均匀行高取模改为按真实视觉行计算（`_text_bottom_partial`）。新增 `tests/test_epub_precise_page_turn.py`（27 项）覆盖精确落点 / 不倒退 / 零重叠 / 无遗漏 / 前进后退可逆 / 遮罩精度 / 取不到行信息回退路径；`test_page_turn_consistency.py` 同步校正为 103 项（含 ←/→ 翻页 + ↑/↓ 逐行路由）。全套现 441/441 通过（2026-09-08 实测，56 批 `run_limited --batch 8`，含 INC-24/25/26/18 修复新增的 48 项）。**2026-09-08 混合 PDF 底部遮罩（INC-18）**：`_update_pdf_line_mask` 分流改按页判定、遮罩至多两段且永不跨越页边界，新增 `tests/test_mixed_pdf_mask.py`（7 项）；变异验证 4 处全部被杀；开发期曾由护栏 `test_last_line_not_over_hidden` 抓住"无 `_page_layouts` 时遮罩误隐藏"回归并即时修复（退化旧文字路径）。独立 QA 复验（2026-09-08）：代码/测试审查、定向复跑、4 处自设变异全杀（partial 语义反转 / 单段次图元不隐藏 / clip 判断反转 / 下页判定取反）、回归抽查 15 项，路由判定 NoOne；复验提出"连续扫描页跨页遮罩可能越界"登记为 INC-28（P3 观察项）。含原历史失败项 `test_epub_renderer_html_safety`（已于 2026-07-31 修复，详见 [§5 已知问题](#5-已知问题)）。独立 QA 变异验证：`TestHalfLineFreeScrollFixes` 4 用例改回旧实现均 FAIL，确认有效拦回归。
 
@@ -81,7 +82,8 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 | `tests/test_mobi_support.py` | 13 | 13 | 0 | MOBI/AZW3 转换：内嵌 `mobi` 库抽取、calibre 回退、DRM 抛 `MobiDrmError`、SHA-256 前 16 位缓存键、异步加载 |
 | `tests/test_epub_large_image_pageturn.py` | 4 | 4 | 0 | 大图（高于视口）翻页：Space/PageDown 逐屏翻看不卡在图顶、回退不贴图顶（INC-19 连带回归） |
 | `tests/test_pdf_enhance.py` | 18 | 18 | 0 | 扫描件文字加深：分位色阶 LUT、强度混合、正常/空白/彩色页跳过、Qt 色彩表像素落点、合成褪色 PDF 端到端对比度提升、缓存键与强度夹紧 |
-| **合计** | **459** | **459** | **0** | 21 个测试文件，2026-12-02 实测全通过 |
+| `tests/test_crop_sanity_and_render_guard.py` | 9 | 9 | 0 | 裁边护栏与渲染防护（INC-29）：右缘竖线页宽度轴裁边归零、正常页裁边不变、纵向裁边不被误伤（下方大段空白页仍裁底）、空 QImage 返回空数组、退化裁边仍整页渲染不超像素上限、渲染像素上限常量、单页渲染异常不中断滚动循环 |
+| **合计** | **468** | **468** | **0** | 22 个测试文件，2026-12-17 实测全通过 |
 
 ---
 
@@ -256,6 +258,18 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 
 - `_pdf_lines` 按需构建并缓存，避免打开/缩放/resize 全量重算（与 TD-08 优化方向一致）
 
+### 4.10 裁边护栏与渲染防护（`test_crop_sanity_and_render_guard.py`，9 项，全部通过）
+
+- **宽度轴裁边护栏**：合成"空白页 + 右缘 1px 竖线" → `_compute_page_crop` 返回 `left=0, right=0`（不再出现 8pt 残条）
+- **正常页不误伤**：内容占页面 ~79% 的合成文字页，护栏前后裁边完全一致且左右仍被裁
+- **纵向裁边保留**：正文在中上部、下方大段空白（keep_h<0.3）的页面 → `crop_bottom > 0`，纵向裁边不被误伤
+- **空图兜底**：`qimage_to_gray_array(QImage())` 返回 size==0 的 uint8 数组，不抛 AttributeError
+- **退化裁边仍可渲染**：monkeypatch 灌入极端裁边 → `render_page` 返回非空 QPixmap 且像素数不超过 `MAX_RENDER_PIXELS`
+- **渲染像素上限**：`MAX_RENDER_HEIGHT_PX` / `MAX_RENDER_PIXELS` 常量与估算逻辑生效
+- **单页异常隔离**：stub renderer 让某页 `render_page` 抛异常 → `_render_visible_pages` 不向外抛，其余页照常渲染
+
+**真实文件验证（QA 独立复算）**：《地缘看世界》359 页逐页对比护栏开/关，仅第 96 页（keep_w=0.004）与第 278 页（keep_w=0.040）两页横向裁边被清零；纵向裁边丢失 0 页；第 91~101 页 × 3 组参数共 33 次渲染零异常；第 96 页输出 1500×2232（整页比例），第 278 页 1500×1141。变异 M1~M9 全部被杀（详见 TDD §10.4 INC-29）。
+
 ---
 
 ## 5. 已知问题
@@ -298,7 +312,8 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 
 - **INC-19（P1，已修复）**：用户实测 EPUB 翻页会"倒退一行"。根因为旧 `_scroll_text_by_viewport` 采用"整屏滚动 `step=lines_per_page×line_h` + `_snap_scroll_to_line()` 倒退对齐"，`line_h` 外推全文遇标题/图片即偏，最后靠 snap 向上倒退补回（与上一屏重叠，倒退量可达 18px）。修复：←/→ 整页翻动改走 `_text_precise_forward_top` / `_text_precise_backward_top`（对齐**真实视觉行**行顶、单次 `setValue`、不倒退、零重叠）；视觉行表 `_text_visual_lines()` 基于 `QTextDocument` 只读布局查询（**绝不调用 `cursorForPosition()`**，避免滚动回调中 Qt 重入崩溃）并带缓存；文本底部遮罩 `_text_bottom_partial` 由均匀行高取模改为遍历真实视觉行表。取不到行信息时回退旧路径，不劣化。
 - **INC-18（P1，已修复 2026-09-08，commit a0440a8）**：混合 PDF（部分页有文字、部分页是扫描/图片）底部遮罩走全局 `not self._pdf_lines` 判定，与翻页/落位按页判定不一致——视口完全落无文字页时遮罩隐藏（半行裸露）、视口跨页时遮罩吞下页开头内容（实证 96px 被吞）。修复：分流改按页 `_current_page_has_text_lines`；遮罩重构为至多两段且**永不跨越页边界**（文字段行表精确钳制、扫描段页顶锚定网格 + 行表补段）；纯文字/纯扫描护栏逐像素一致。回归测试 `tests/test_mixed_pdf_mask.py`（7 项），变异验证 4 处全部被杀，全量 441/441。
-- **回归测试**：新增 `tests/test_epub_precise_page_turn.py`（27 项）覆盖精确落点 / 单次 setValue 不倒退 / 零重叠 / 无遗漏 / 前进后退可逆 / 遮罩按真实视觉行 / 取不到行信息回退；`test_page_turn_consistency.py` 为 101 项。全套 393/393 通过（2026-09-04 时点；现 441/441，见 §1 总计与 INC-24/25/26/18 修复记录）。
+- **回归测试**：新增 `tests/test_epub_precise_page_turn.py`（27 项）覆盖精确落点 / 单次 setValue 不倒退 / 零重叠 / 无遗漏 / 前进后退可逆 / 遮罩按真实视觉行 / 取不到行信息回退；`test_page_turn_consistency.py` 为 101 项。全套 393/393 通过（2026-09-04 时点；现 468/468，见 §1 总计与 INC-24/25/26/18/29 修复记录）。
+- **INC-29（P1，已修复 2026-12-17，commit ea52613 + dbb69fd）**：用户实测《地缘看世界》第 95~96 页崩溃，`pdf_enhance.qimage_to_gray_array` 报 `'NoneType' object has no attribute 'asstring'`。根因：第 96 页几乎空白、右缘有纵向线段，裁边算法误判为内容，`_compute_page_crop` 返回 `(1804,0,0,0)`（1812pt 页宽只剩 8pt）→ `zoom=1800/8=225` → `get_pixmap` 生成 1800×606,825（1.09GB）→ `scaled` 分配失败返回 null QImage → `constBits()` 为 None。修复：宽度轴裁边护栏 `CROP_MIN_KEEP_WIDTH_RATIO=0.3`（高度轴不加——纵向裁边不放大 zoom，首版误加会误伤 p4/106/157/187 的空白底边裁剪，QA Round1 判出后收窄）、渲染像素上限 12000px / 32M px、`qimage_to_gray_array` 空图兜底、`_render_visible_pages` 单页 try/except、`CROP_CACHE_VERSION` 2→3。QA 两轮复验：Round2 PASS（NoOne），全书 359 页仅 p96/p278 两页裁边变化、纵向裁边零丢失、33 次真实渲染零异常、变异 M1~M9 全杀，新增 `test_crop_sanity_and_render_guard.py` 9 项，全量 **468/468**。
 
 
 ---

@@ -19,6 +19,7 @@
 > **v1.9 修订说明（2026-09-07）**：**INC-24（P0）修复闭环**（commit 47c5b44 + aca621c，BugFix 团队流程：工程师实现 → QA 独立复验（5 处变异验证，2 处存活驳回）→ 第二轮补齐）。新增 `_pdf_lines_page_range` 行表窗口区间记录、`next_page`/`prev_page` 无文字页拦截（严格不等式保证单调）、`k<=0` 分支拦截、前进方向对称上界守卫；新增 `test_mixed_pdf_paging.py` 32 项，全量回归 425/425。登记 INC-27（行表按需窗口极端布局软误判，P3 观察项）。
 > **v1.9 追记（2026-09-07 晚，commit 06a2370）**：**INC-25（P1）/ INC-26（P2）修复闭环**。INC-25：`CropWorker.run` 静默吞错改为记 WARNING（含文件/已完成页数/异常）+ 发射已成功页部分结果（部分裁边优于无裁边），`finally` 兜底关闭文档（修复异常路径句柄泄漏），取消路径保持静默；INC-26：新增 `_cancel_pending_settle_snap()` 并在 `open_book`/`close_book` 入口调用，消除跨书误吸附。新增 `test_crop_worker_error_handling.py`（5 项）/ `test_settle_snap_cancel.py`（4 项），变异验证两处均被杀，全量回归 **434/434**。§10.4 当前未闭环项仅剩 INC-18（P1）与 INC-27（P3 观察项）。
 > **v1.9 追记二（2026-09-08，commit a0440a8）**：**INC-18（P1）修复闭环——§10.4 仅剩 INC-27（P3 观察项）**。`_update_pdf_line_mask` 分流由全局 `not self._pdf_lines` 改为按页 `_current_page_has_text_lines(top)`（与翻页/落位一致）；遮罩重构为**至多两段**（主段 `_pdf_mask_item` + 次段 `_pdf_mask_item2`，`_compute_pdf_mask_segments` 统一计算、`_apply_pdf_mask_segments` 渲染），**段永不跨越页边界**：文字段用行表精确钳制，扫描段按页顶锚定估算网格、下页为文字页时由行表精确补段；纯文字/纯扫描文档行为与修复前逐像素一致（护栏），无 `_page_layouts` 时退化旧路径。新增 `test_mixed_pdf_mask.py` 7 项；变异验证 4 处全部被杀；全量回归 **441/441**（56 批，`run_limited --batch 8`）。独立 QA 复验（严过关）：代码/测试审查、定向复跑、4 处**自设**变异全杀、回归抽查 15 项，路由判定 NoOne；复验提出的"扫描页→连续扫描页跨页遮罩可能越界"登记为 **INC-28**（P3 观察项）。§10.4 未闭环仅剩 INC-27/28（P3 观察项）。
+> **v1.10 追记（2026-12-17，commit ea52613 + dbb69fd）**：**INC-29（P1）修复闭环——PDF 退化裁边致渲染崩溃**。用户实测《地缘看世界》第 95~96 页崩溃于 `pdf_enhance.qimage_to_gray_array`（`'NoneType' object has no attribute 'asstring'`）。根因：第 96 页几乎空白但右缘有纵向线段，`CropWorker._compute_page_crop` 返回 `(1804,0,0,0)`，1812pt 页宽仅剩 8pt 内容区 → `zoom = render_width/clip.width = 225` → `get_pixmap` 申请 1800×606,825（1.09GB）→ `scaled` 分配失败返回 null QImage → `constBits()` 为 None。修复：① `CropWorker._compute_page_crop` 增**宽度轴**护栏 `CROP_MIN_KEEP_WIDTH_RATIO=0.3`（保留率过低则 left=right=0；**高度轴刻意不加护栏**——纵向裁边不放大 zoom，加了会误伤第 4/106/157/187 页的空白底边裁剪）；② `_render_single_page` 渲染前像素估算上限 `MAX_RENDER_HEIGHT_PX=12000` / `MAX_RENDER_PIXELS=32M`，超限退回整页；③ `qimage_to_gray_array` 对 null 图返回 `(0,0)` 空数组、增强分支空图回退 RGB；④ `_render_visible_pages` 单页 try/except + warning + continue；⑤ `CROP_CACHE_VERSION` 2→3。新增 `test_crop_sanity_and_render_guard.py` 9 项（`test_omni_reader.py` 两个密度阈值用例改为临时关闭护栏运行，断言未削弱）。独立 QA 两轮复验（严过关）：Round1 判出高度轴误伤 4 页 → 工程师收窄；Round2 PASS（NoOne）——全书 359 页仅 p96/p278 两页裁边变化、纵向裁边零丢失、33 次真实渲染零异常、变异 M1~M9 全杀、全量回归 **468/468**（59 批，22 个测试文件）。
 > **v1.8 修订说明（2026-09-04）**：代码逻辑审查（三轮独立审计 + 主理人逐行复核）发现 3 项新缺陷登记为 INC-24~26（混合文档键盘翻页跳过扫描页 P0、CropWorker 静默吞错 P1、settle-snap 定时器跨书不取消 P2），均为代码待修复项；另更正 Book 数据模型 `file_hash` 字段描述（"完整 SHA-256" → 前 16 位截断，与 `compute_file_hash` 实现一致）。
 > **v1.7 修订说明（2026-09-04）**：文档一致性第二轮审计（对齐 08-31~09-03 代码变更，详见 `./PRD_INCONSISTENCIES.md` #12~#17）。主要变更：① **新增 §4.5 Markdown 渲染管线**（433706b：mistune 3.x + Pygments + QTextBrowser，`TEXT_MODE_RENDERERS`/`FULL_HTML_RENDERERS` 常量重构）并同步 §1 选型表、§2.2 模块表（补 `markdown_renderer.py`）；② **§8.1 与 INC-13 更正 `get_crop_rect` 语义**——87c726e 已移除逐页模式的 `max(逐页, 全局下界)` 兜底，改为直接返回该页结果；③ **§1/§2.2/§9 MOBI 转换方案更正**为"内嵌 `mobi` 库优先、calibre 可选回退"（4f12436 引入 `mobi_converter.py`，此前仅时序图/错误处理表更新，选型表与模块表漏改）；④ §4.3.1 步骤 5 图片路径重写更新（46e2e4c：临时目录按书哈希隔离、以文档 href 为基准解析、manifest 全 image/* 扫描、`<head/>` 展开）；⑤ §10.4 新增 INC-20~INC-23。
 
@@ -1589,6 +1590,7 @@ except Exception:
 | INC-17 | 扫描版行高自相关取全局最大峰 + 下界过高，紧排/谐波行高成倍误判 | P2 | 功能缺陷 | ✅ 已修复（首峰选择 + 下界放宽） |
 | INC-18 | 混合 PDF（含无文字页）底部遮罩走全局 `_pdf_lines` 判定，吞下页内容 / 裸露半行 | P1 | 功能缺陷 | ✅ 已修复 |
 | INC-19 | EPUB 翻页"整屏+snap 倒退"致上一屏重叠（用户实测倒退一行）；文本遮罩用均匀行高取模遇标题/图片偏 10px 级 | P1 | 体验/功能缺陷 | ✅ 已修复（←/→ 精确前进 + 遮罩按真实视觉行） |
+| INC-29 | PDF 退化裁边（内容区仅剩 8pt 宽）致 zoom=225 申请 1.09GB 位图，`scaled` 分配失败返回 null QImage → `qimage_to_gray_array` 抛 AttributeError（第 96 页崩溃） | P1 | 崩溃 | ✅ 已修复（宽度轴裁边护栏 + 渲染像素上限 + 空图兜底 + 单页异常隔离） |
 
 #### 10.4.1 逐条明细
 
@@ -1826,6 +1828,15 @@ except Exception:
 - **影响**：混合文档"连续扫描页"场景下背景色矩形多盖/漏盖不足一行，不丢内容、不崩溃；纯扫描文档为修复前即有的护栏语义（整档单页网格），非 INC-18 引入的回归。
 - **处置**：暂不修复。若实测复现，根治方向是扫描页跨页时按下一页自身页顶锚定分段（与文字页分支对称），改动局限于 `_compute_pdf_mask_segments` 扫描分支。
 - **状态**：⏳ 观察项（P3）。
+
+**INC-29（v1.10 登记）｜ PDF 退化裁边致 GB 级位图分配失败，渲染崩溃（`qimage_to_gray_array` AttributeError）** — ✅ 已修复（v1.10，commit ea52613 + dbb69fd）
+
+- **现象（用户报告）**：打开《地缘看世界》（359 页）滚动到第 95 页前后崩溃：`pdf_enhance.py:147 qimage_to_gray_array → 'NoneType' object has no attribute 'asstring'`，调用链 `reader_view._render_visible_pages (1448) → pdf_renderer.render_page → _render_single_page (731)`。
+- **根因**：第 96 页几乎空白、右缘有一条纵向线段，非白像素数达到内容密度阈值 → `_compute_page_crop` 返回 `(left=1804, top=0, right=0, bottom=0)`，1812pt 页宽只剩 8pt；`clip_rect` 非空不走兜底 → `zoom = 1800/8 = 225` → `get_pixmap` 生成 1800×606,825（1.09GB）→ `gray.scaled()` 分配失败返回 null QImage → `constBits()` 为 None → AttributeError 中断整轮滚动渲染。全书另有 p278（keep_w=0.040）为同类潜伏崩溃页。
+- **修复**：① 裁边护栏（仅宽度轴）`CROP_MIN_KEEP_WIDTH_RATIO=0.3`；② 渲染像素上限 `MAX_RENDER_HEIGHT_PX=12000` / `MAX_RENDER_PIXELS=32_000_000`；③ `qimage_to_gray_array` 空图兜底 + 增强分支回退 RGB；④ `_render_visible_pages` 单页异常隔离；⑤ `CROP_CACHE_VERSION` 2→3（旧坏裁边缓存作废）。
+- **设计取舍**：高度轴**不加**护栏——`zoom = render_width / clip.width` 只由宽度决定，纵向裁得再窄渲染高度反而更小，与本次崩溃无因果；首版误加后 QA 查出误伤 p4/p106/p157/p187（这些页正文在上、下方大片空白，原纵向裁边可放大约 1.27 倍、少 3.5 倍滚动），收窄后恢复。
+- **测试**：`tests/test_crop_sanity_and_render_guard.py` 9 项（宽度轴护栏、纵向裁边保留、空图返回空数组、退化裁边仍整页渲染、渲染像素上限、单页异常不中断循环等）+ 既有四套回归；全量 468/468。
+- **状态**：✅ 已修复（v1.10）。
 
 ---
 

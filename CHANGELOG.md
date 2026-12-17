@@ -14,6 +14,8 @@
 
 ### 修复
 
+- **渲染崩溃（INC-29）：退化裁边导致 GB 级位图分配失败**：`CropWorker._compute_page_crop` 对“几乎空白但边缘有线段”的页面误判内容边界（如《地缘看世界》第 96 页，1812pt 页宽只剩 8pt），`zoom = 渲染宽度 / 裁边宽度` 被放大到 225 倍，`get_pixmap` 申请 1.09GB 位图，`scaled` 分配失败返回 null QImage，`qimage_to_gray_array` 取 `constBits()` 得 None 后抛 AttributeError 中断滚动渲染。修复：① 裁边增**宽度轴**合理性护栏 `CROP_MIN_KEEP_WIDTH_RATIO=0.3`（保留率过低则放弃该页横向裁边；高度轴不加，避免误伤空白底边裁剪）；② 渲染前像素估算上限 `MAX_RENDER_HEIGHT_PX=12000` / `MAX_RENDER_PIXELS=32_000_000`，超限退回整页；③ `qimage_to_gray_array` 空图兜底、增强分支回退 RGB；④ `_render_visible_pages` 单页异常隔离；⑤ `CROP_CACHE_VERSION` 2→3。新增 `tests/test_crop_sanity_and_render_guard.py` 9 项，全量 468/468。
+
 - **PDF 裁边 A+B（边缘孤立噪点过滤 + 逐页/全局安全网）**：
   - **A（实质修复）**：`_compute_page_crop` 的四边判定由 `np.any(灰度 < 阈值)` 改为"该边非白像素数达到最小内容阈值"才认定为内容（新增常量 `CROP_MIN_CONTENT_RATIO=0.01`、`CROP_MIN_CONTENT_PIXELS=8`）。过滤扫描页左/右缘的孤立灰噪点（如 p141 左缘 5px 噪点），避免白边裁不掉。实测真实书籍第 141 页 `crop_left` 由旧算法 `0` 变为新算法 `53`（pt），上/右/下三边不变、无副作用；p153/p209 同样修复，p161/p225/p105/p121 等白边回收更充分。
   - **B（防御性安全网）**：`get_crop_rect` 逐页模式返回 `max(逐页裁边, 全局下界)`。当前全局裁边取各页 min（最保守），故对已知缓存页恒等；仅当页 key 不在 `_per_page_crop`（默认 `[0,0,0,0]`）时抬升到全局下界兜底。p141 的真实修复 100% 来自 A。
