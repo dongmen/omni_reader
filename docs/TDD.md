@@ -1871,7 +1871,7 @@ except Exception:
 - **需求**：用户实测 P0 后反馈"文件中的图片不能在重排时正常显示"，确认走方案 1——插图按原位置混排进文字流（非每段附原页缩略图）。根因：P0 的 `extract_pdf_blocks` 只收 type==0 文本块，`type==1` 图片块被跳过，HTML 里根本没有 `<img>`。
 - **实现**：`extract_pdf_blocks` 收集图片块（image/ext/width/height/bbox，宽或高 <8px 装饰图过滤）；新增 `build_reflow_elements` 把文本行与图片按 (page, bbox.y, bbox.x) 统一排序，图片输出占位符 `%%OMNI_IMG_n%%`（在 html.escape 之后插入，不被转义破坏）+ `<div class="pdf-reflow-figure">`，`build_reflow_html` 保留 P0 纯文字包装。渲染器照搬 EPUB 的按书哈希隔离临时目录（独立根 `omni_reader_reflow_images`，防与 EPUB 串图）、每次 load 清空重建、close rmtree；占位符替换为 `file:///` 绝对路径；CSS `img{max-width:100%;height:auto}` 随窗口自适应。写图失败降级 alt 文字不崩，主题/字号切换复用已写盘图片。
 - **验证**：新增 `test_pdf_reflow_images.py` 6 项；独立 QA 增量 122、全量 **491/491**、4/4 变异拦截（过滤阈值/图文排序/路径替换/close 清理）、真实边界 8/8（含按书 sha256 隔离、写盘异常降级、主题重建图片不失效）。注：PyMuPDF 会重编码源 PNG（字节 hash 变），属 fitz 行为非缺陷。打包后解 PYZ 核验 `build_reflow_elements`/`_write_image` 等 6 个新符号入包。
-- **状态**：✅ P1 图片已实现（初测发现 jpx 裂图，见下方 FEAT-REFLOW-P1-FIX）；尚未合并 master。P2 扫描页 OCR、P3 重排态标注仍未排期。
+- **状态**：✅ P1 图片已实现并合并 master（初测发现 jpx 裂图，见下方 FEAT-REFLOW-P1-FIX）。P2 扫描页 OCR 见下方 FEAT-REFLOW-P2；P3 重排态标注仍未排期。
 
 **FEAT-REFLOW-P1-FIX（2026-12-18，commit 30a4b01）｜ JPEG2000 插图裂图修复**
 
@@ -1879,7 +1879,17 @@ except Exception:
 - **修复**：`pdf_reflow_renderer.py` 新增 `_to_png_bytes()`（PIL 转 PNG 主路径，保留 Alpha；`fitz.Pixmap.tobytes("png")` 兜底），`_write_image()` 对 jpx/jp2/j2k/jpc/jpf/j2c 及未知格式归一化为 PNG，Qt 原生格式原样写盘。
 - **验证**：新增 `test_pdf_reflow_image_formats.py` 7 项，用真实 JPEG2000 字节做端到端断言（写盘 .png + QImage 可加载 + QTextBrowser 像素级对照破图 + 灰度/Alpha + 原生格式不误转）。独立 QA：全量 **498/498**、变异关闭转换后 5 FAIL、**真实书 431 页 330 张图全部可加载/0 失败/无 jpx 残留**。
 - **教训（流程改进）**：图片/字体等"格式兼容性"功能，测试不能只用合成的标准格式，必须纳入用户真实文件的编码类型（本例 jpx）；且断言要验证**最终渲染结果**（像素级/QImage 可加载），不能只验 HTML 字符串与文件存在。
-- **状态**：✅ 已修复并打包测试版待用户实测；尚未合并 master。
+- **状态**：✅ 已修复并合并 master（cbb654b）。
+
+**FEAT-REFLOW-P2（v1.12 设计决策，2026-12-18，分支 ocr-scan-reflow，HEAD 4499ffe）｜ 扫描页 OCR 重排 + 内置 Tesseract**
+
+- **需求边界（用户拍板）**：OCR 引擎 = **Tesseract 内置**（随包分发、免安装、免管理员权限）；触发时机 = **开重排即后台全书识别**。扫描页（无文字层）也要能流式重排，与 P0/P1 共用同一套 `QTextBrowser` 全文管线。
+- **设计**：页级分流——有文字层页走 P0/P1 原抽取路径（不调 OCR），无文字层页调注入的 `ocr_fn` 把识别结果伪造成同 schema 文本块，按 (page, bbox.y, bbox.x) 与文字统一排序；>85% 页面面积的整页嵌入图跳过，避免 OCR 文字上叠整页图。识别块带 conf，低置信度页兜底显示原页缩略图。`OcrWorker(QThread)` 分批识别（OCR_BATCH_SIZE=5）发 `ocr_progress`/`ocr_finished` 信号，不阻塞 UI；页级缓存键 = 文件 hash + page + dpi + lang + `OCR_CACHE_VERSION`，改字体/主题重包不重复 OCR。常量集中在 `constants.py`（`OCR_DEFAULT_LANG="chi_sim+eng"`、`OCR_DEFAULT_DPI=300`、`OCR_LOW_CONF_THRESHOLD=60` 等）。
+- **内置引擎**：新增 `src/core/pdf_ocr.py` 的 `create_tesseract_ocr(lang, dpi, tesseract_cmd)`——lazy import pytesseract、异常降级返回 []（无引擎时走缩略图兜底、绝不把异常抛进 Qt 线程）、行级分组带 bbox/conf/size；`default_tesseract_cmd()` 定位随包分发的引擎（源码态回溯 `vendor/tesseract`，打包态试 `sys.executable` 同级 / `_internal` / `sys._MEIPASS`），优先级 显式 cmd > `OMNI_TESSERACT_CMD` > 内置 > PATH。tessdata 用临时 `TESSDATA_PREFIX` 子进程环境变量注入（pytesseract 0.3.13 在 Windows 以 `shlex.split(posix=False)` 解析 config，`--tessdata-dir` 带引号路径会失灵），调用后恢复。
+- **内置运行时获取（攻关记录）**：官方 UB Mannheim NSIS 安装包静默安装需 UAC 提升（当前账号非管理员、无 PATH 引擎），7-Zip 9.20/23.01 x86/x64 均无法解包其 NSIS 封装，choco/winget 也失败；conda 16MB 瘦包缺运行时 DLL、老 build 手动拼 DLL 遇 VC9/VC14 混搭死路。**可行路径**：micromamba 2.10.0 从清华镜像拉 conda-forge 自包含构建 `tesseract 4.1.1 h17c68af_6`（30 包 199MB、约 27 分钟，repodata 500MB+），Transaction 后 exe 仍报 0xC0000135——pefile 递归解析传递闭包才找到漏装的 `libdeflate.dll`（libtiff 4.4 依赖、conda 元数据漏装），补装后中文 OCR 通过；`chi_sim.traineddata` 从 tessdata_fast 的 jsdelivr CDN 取得（GitHub raw 超时）。按 PE 传递闭包精简为 **19 个 DLL + 4 语言包（chi_sim/chi_sim_vert/eng/osd）、38.3MB** 的 `vendor/tesseract/`，独立验证中文 OCR 通过。`build.spec` 以 datas 收进 `_internal/tesseract`，pytesseract 入 hiddenimports。
+- **验证**：新增 `test_pdf_ocr_reflow.py` 7 项（框架，独立 QA 5/5 PASS、变异 A/B 分别 4/1 FAIL）+ `test_pdf_ocr_builtin.py` 10 项（定位/优先级/TESSDATA 注入恢复/真实中文 OCR/降级）；全量 **515/515**。端到端独立 QA（HEAD 4499ffe）：源码态 2 页无文字层扫描 PDF 识别 8 块、平均 conf 86.44、耗时 4.21s、HTML 命中 6 关键词、0 个 `<img>`（整页图未叠加）11/11 PASS；打包态包内引擎 CLI 识别中文 rc=0、frozen 定位均正确 9/9 PASS；降级路径（引擎/语言包失效）返回 [] 不崩且环境严格恢复；变异（vendor 路径改错）3 FAIL、恢复后 sha256 逐字节一致。**结论：测试版 exe 可交付实测，无阻断问题。**
+- **已知边界**：Tesseract 4.x 中文偶有形近/同音错字（识别精度正常水平）；扫描书约 2s/页、大部头后台分批显示进度属预期；未做 GUI 层自动化点击实测（exe 无 CLI 文件入参），需用户手动开「重排」开关验证。
+- **状态**：✅ P2 已实现、端到端 QA 通过、测试版待用户实测；HEAD 4499ffe，合并/发布按 P0/P1 流程在实测确认后执行。
 
 ---
 

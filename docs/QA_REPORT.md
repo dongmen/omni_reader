@@ -40,7 +40,9 @@
 | PDF 文字流式重排（`test_pdf_reflow.py`，P0 MVP） | 9 | 9 | 0 | PASS |
 | PDF 重排插图随文混排（`test_pdf_reflow_images.py`，P1） | 6 | 6 | 0 | PASS |
 | JPEG2000 图片格式修复（`test_pdf_reflow_image_formats.py`，P1） | 7 | 7 | 0 | PASS |
-| **总计** | **498** | **498** | **0** | PASS |
+| 扫描页 OCR 重排框架（`test_pdf_ocr_reflow.py`，P2） | 7 | 7 | 0 | PASS |
+| 内置 Tesseract 集成（`test_pdf_ocr_builtin.py`，P2） | 10 | 10 | 0 | PASS |
+| **总计** | **515** | **515** | **0** | PASS |
 
 全部 272 项测试通过。2026-08-26 起随标注功能（标注模式 + 双渲染路径 + 标注列表/导出）与竖屏适配（工具条「⋯」溢出折叠、标注工具条内部横向滚动）新增 `test_annotation_ui` / `test_annotation_text` / `test_annotation_exporter` / `test_annotation_store` / `test_toolbar_overflow` / `test_annotation_toolbar_scroll` / `test_pdf_lines_lazy` 共 73 项；另 `test_omni_reader` 与 `test_page_turn_consistency` 各增 4/1 项；全套 263/263 通过。2026-08-21 起新增/扩展用例：A+B 裁边修复新增 `test_compute_page_crop_filters_stray_left_noise` / `test_get_crop_rect_per_page_safety_net` / `test_crop_content_density_constants` 及 QA 补充的 `test_compute_page_crop_threshold_axis_orientation`（4 项，落 `test_omni_reader.py`）；半行修复 (`8c820a9`) 新增 `TestLastLineNotOverHidden` / `TestScannedNextPageSnap`（2 项，落 `test_page_turn_consistency.py`）。2026-08-24 进一步扩展（`1aa4bf5`，真实使用场景）：新增 `TestHalfLineFreeScrollFixes` 4 项——`test_free_scroll_settle_snaps_to_line`（自由滚动停止后 settle-snap 对齐）、`test_snap_scanned_top_anchored_to_page`（扫描版按当前页顶锚定）、`test_mixed_doc_next_page_uses_scanned_path`（混合文档停在扫描页走扫描路径）、`test_free_scroll_settle_text_mode_snaps_up`（文字模式向上 snap）；并调整 `test_next_on_last_page_goes_to_maximum` 落点 1504→1496（`next_page` 按当前页分支后扫描版走页顶网格）。**2026-08-28 扫描版行高修复迭代**：新增 `tests/test_scanned_line_detection.py`（11 项）——自相关基频检测在 dpr=1/2 下对 16/20/24/28pt 场景行距精确反推、估算优先真实行高、`next_page` 首行对齐；并实证发现并修复两个残留缺陷：**INC-16（缓存污染）**——锚定页未渲染时借用他页行高写入锚定页缓存，混合行高文档首行对齐永久错（实证：页0=20/页1=40，页1 渲染后仍返回 20）；**INC-17（谐波/紧排误判）**——自相关取全局最大峰 + 搜索下界过高，紧排场景行高成倍高估（实证：10px/dpr=2 旧实现检测 60，应为 10）。两缺陷均已修复并补回归测试（`test_estimate_cache_not_poisoned_by_other_page` / `test_detect_tight_lines_not_harmonic`）。**2026-08-31 EPUB 精确翻页（INC-19）**：EPUB 的 ←/→ 整页翻动由「整屏滚动 + snap 倒退」改为**精确前进**（`_text_precise_forward_top` / `_text_precise_backward_top`，对齐真实视觉行行顶、单次 `setValue` 不倒退、与上一屏零重叠），消除用户实测的「倒退一行」重叠加；文本底部遮罩同步由均匀行高取模改为按真实视觉行计算（`_text_bottom_partial`）。新增 `tests/test_epub_precise_page_turn.py`（27 项）覆盖精确落点 / 不倒退 / 零重叠 / 无遗漏 / 前进后退可逆 / 遮罩精度 / 取不到行信息回退路径；`test_page_turn_consistency.py` 同步校正为 103 项（含 ←/→ 翻页 + ↑/↓ 逐行路由）。全套现 441/441 通过（2026-09-08 实测，56 批 `run_limited --batch 8`，含 INC-24/25/26/18 修复新增的 48 项）。**2026-09-08 混合 PDF 底部遮罩（INC-18）**：`_update_pdf_line_mask` 分流改按页判定、遮罩至多两段且永不跨越页边界，新增 `tests/test_mixed_pdf_mask.py`（7 项）；变异验证 4 处全部被杀；开发期曾由护栏 `test_last_line_not_over_hidden` 抓住"无 `_page_layouts` 时遮罩误隐藏"回归并即时修复（退化旧文字路径）。独立 QA 复验（2026-09-08）：代码/测试审查、定向复跑、4 处自设变异全杀（partial 语义反转 / 单段次图元不隐藏 / clip 判断反转 / 下页判定取反）、回归抽查 15 项，路由判定 NoOne；复验提出"连续扫描页跨页遮罩可能越界"登记为 INC-28（P3 观察项）。含原历史失败项 `test_epub_renderer_html_safety`（已于 2026-07-31 修复，详见 [§5 已知问题](#5-已知问题)）。独立 QA 变异验证：`TestHalfLineFreeScrollFixes` 4 用例改回旧实现均 FAIL，确认有效拦回归。
 
@@ -91,7 +93,9 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 | `tests/test_pdf_reflow.py` | 9 | 9 | 0 | PDF 文字流式重排（P0 MVP）：文字层探测（有/无）、行级抽取与 HTML 转义、字号标题分级、扫描版提示、全文管线归属、主题重建、目录树与页文本 |
 | `tests/test_pdf_reflow_images.py` | 6 | 6 | 0 | PDF 重排插图随文混排（P1）：图片块抽取、图文 y 序、装饰图过滤、P0 无图包装、渲染器写盘/close 清理、主题重建图片路径仍有效 |
 | `tests/test_pdf_reflow_image_formats.py` | 7 | 7 | 0 | JPEG2000 格式修复（P1）：jpx 魔数与抽取、写盘 .png 且 QImage 可加载、HTML file:/// 可加载、QTextBrowser 彩色像素对照破图、灰度/Alpha jpx、原生 png/jpeg 不误转 |
-| **合计** | **498** | **498** | **0** | 26 个测试文件，2026-12-18 实测全通过 |
+| `tests/test_pdf_ocr_reflow.py` | 7 | 7 | 0 | 扫描页 OCR 重排框架（P2）：页级文字层分流、OCR 伪块 schema 与 bbox 映射、整页大图跳过、QThread 分批进度、页级缓存键、低置信度缩略图兜底、fake OCR 端到端 HTML |
+| `tests/test_pdf_ocr_builtin.py` | 10 | 10 | 0 | 内置 Tesseract 集成（P2）：default_tesseract_cmd 源码/打包定位、显式 cmd 优先级、TESSDATA_PREFIX 注入与恢复、真实中文 OCR、无引擎降级 |
+| **合计** | **515** | **515** | **0** | 28 个测试文件，2026-12-18 实测全通过 |
 
 ---
 
@@ -311,6 +315,14 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 - **修复**：`pdf_reflow_renderer.py` 新增 `_to_png_bytes()`——PIL `Image.open` → RGBA/RGB → save PNG，失败用 `fitz.Pixmap.tobytes("png")` 兜底；`_write_image()` 对 jpx/jp2/j2k/jpc/jpf/j2c 及未知格式转 PNG，Qt 原生格式（png/jpg/jpeg/bmp/gif/webp/tiff）原样写盘避免无谓开销。
 - **堵盲区**：新测试用 PIL 生成 JPEG2000 字节插入合成 PDF，断言写盘为 .png 且 **`QImage` 能加载**、HTML file:/// 指向的文件可加载、**QTextBrowser 像素级对照**（转 PNG 后红色像素 >100，破图图标为 0）、灰度/Alpha jpx、原生格式不误转。
 - **独立验收（2026-12-18）**：增量 22、全量 **498/498**（63 批）；变异验证——关闭转换逻辑后 5 FAIL（证实测试真能抓回归）；**真实书端到端 431 页：330 张图全部 `QImage` 可加载、0 失败、临时文件后缀全 .png 无 jpx 残留**。说明：变异"仅清空 `_JPEG2000_EXTS`"因 `raw_ext not in _QT_NATIVE_IMAGE_EXTS` 兜底分支而不 FAIL（不影响修复正确性，属冗余分支覆盖问题，非阻塞）。
+
+### 4.15 扫描页 OCR 重排 + 内置 Tesseract（`test_pdf_ocr_reflow.py` 7 项 + `test_pdf_ocr_builtin.py` 10 项，全部通过）
+
+- **框架（`test_pdf_ocr_reflow.py` 7 项）**：页级分流（`page_has_text_layer`，有文字层页不调 OCR）、OCR 伪块 schema 与 bbox 映射（像素→pt 缩放 + 页面偏移）、>85% 整页大图跳过（防 OCR 文字叠整页图）、`OcrWorker(QThread)` 分批识别 + `ocr_progress`/`ocr_finished` 信号、页级缓存键（文件 hash + page + dpi + lang + OCR_CACHE_VERSION）、低置信度原页缩略图兜底、fake OCR 端到端 HTML。框架独立 QA：5/5 PASS，变异测试 A（conf 门禁极端化）4 FAIL / B（整页图跳过反转）1 FAIL，证明用例有效。
+- **内置引擎集成（`test_pdf_ocr_builtin.py` 10 项）**：`default_tesseract_cmd()` 源码态回溯 `vendor/tesseract`、打包态试 `sys.executable` 同级 / `_internal` / `sys._MEIPASS`；`create_tesseract_ocr()` 无参自动挂载内置引擎，优先级 显式 cmd > `OMNI_TESSERACT_CMD` > 内置 > PATH；tessdata 用临时 `TESSDATA_PREFIX` 子进程环境变量注入（pytesseract 0.3.13 在 Windows 以 `shlex.split(posix=False)` 解析 config，`--tessdata-dir` 带引号路径会失灵），调用后恢复；真实中文 OCR + 无引擎降级返回 []。
+- **内置运行时**：Tesseract 4.1.1 + leptonica 1.78，自包含 19 个 DLL + 4 个语言包（chi_sim/chi_sim_vert/eng/osd），精简目录 `omni_reader/vendor/tesseract/` 38.3MB。获取路径：因官方 NSIS 安装包需管理员权限、conda 瘦包缺运行时，最终用 micromamba 拉 conda-forge 自包含构建（`h17c68af_6`，178MB）解出完整依赖闭包，补装传递依赖 `libdeflate.dll`，中文包从 tessdata_fast CDN 取得，再按 PE 传递闭包精简。`build.spec` 以 datas 收进 `_internal/tesseract`，pytesseract 入 hiddenimports。
+- **端到端独立验收（2026-12-18，HEAD 4499ffe）**：① 源码态——生成 2 页无文字层扫描 PDF（msyh.ttc 铺满页），内置引擎产出 8 文本块、平均 conf 86.44、耗时 4.21s，重排 HTML 命中 6 个中文关键词、跨页 `<hr>` 正常、**0 个 `<img>`**（整页扫描图未重复叠加），11/11 PASS；② 打包态——包内 tesseract.exe CLI 识别中文 rc=0、输出正确，frozen 定位（有/无 `_MEIPASS`）均正确，9/9 PASS；③ 全量 **515/515**（82.52s，1 既有 imghdr 弃用警告），降级路径（引擎/语言包均失效）返回 [] 不崩溃且环境严格恢复；④ 变异——`vendor/tesseract` 路径改错后 3 个内置定位用例 FAIL，恢复后 sha256 逐字节一致。**结论：测试版 exe 可交付用户实测扫描版 PDF 重排，无阻断问题。**
+- **已知边界**：Tesseract 4.x 中文识别偶有形近/同音错字（如"关"→"天"、"描"→"摘"），属识别精度正常水平；扫描书约 2s/页、大部头后台分批识别并显示进度，属预期。未做 GUI 层自动化点击实测（exe 无 CLI 文件入参），需用户手动开启「重排」开关验证。
 
 ---
 

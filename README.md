@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/PyQt6-6.7.1-41CD52?logo=qt&logoColor=white)](https://pypi.org/project/PyQt6/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4?logo=windows&logoColor=white)](#环境要求)
-[![Tests](https://img.shields.io/badge/tests-498%20passed-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-515%20passed-brightgreen)](#测试)
 
 > 版本 v1.3-dev | 更新 2026-12-02 | 状态 开发中
 
@@ -112,11 +112,14 @@ OmniReader Lite 是一款面向重度阅读者的桌面电子书阅读器。核�
     │   │   ├── annotation_store.py  # 书签/高亮/划线/批注存储
     │   │   ├── annotation_exporter.py
     │   │   ├── history_store.py     # 阅读历史
-    │   │   └── search_engine.py     # 全文搜索
+    │   │   ├── search_engine.py     # 全文搜索
+    │   │   ├── pdf_text_extractor.py # PDF 文字流式抽取（P0）+ 扫描页 OCR 分流（P2）
+    │   │   └── pdf_ocr.py           # 内置 Tesseract 引擎挂载点（P2，懒加载）
     │   ├── renderers/               # 渲染层
     │   │   ├── base_renderer.py
     │   │   ├── pdf_renderer.py      # PDF 渲染 + 逐页裁边 + 行表
     │   │   ├── pdf_enhance.py       # 扫描件自适应色阶加深
+    │   │   ├── pdf_reflow_renderer.py # PDF 文字流式重排（P0/P1/P2，全文管线）
     │   │   ├── epub_renderer.py
     │   │   ├── markdown_renderer.py
     │   │   └── txt_renderer.py
@@ -132,7 +135,9 @@ OmniReader Lite 是一款面向重度阅读者的桌面电子书阅读器。核�
     │   │   └── styles.py
     │   └── utils/
     │       ├── path_utils.py / crypto_utils.py / image_cache.py
-    ├── tests/                       # 26 个测试文件 / 498 项用例
+    ├── vendor/
+    │   └── tesseract/               # 内置 OCR 运行时（4.1.1，38MB：exe + 19 DLL + 4 语言包）
+    ├── tests/                       # 28 个测试文件 / 515 项用例
     └── userdata/                    # 运行时数据（.gitignore 排除，不入库）
 ```
 
@@ -223,9 +228,9 @@ set QT_QPA_PLATFORM=offscreen
 venv\Scripts\python -m pytest tests/
 ```
 
-**当前测试状态**（2026-12-18 实测）：**26 个测试文件、498 项用例全部通过**。
+**当前测试状态**（2026-12-18 实测）：**28 个测试文件、515 项用例全部通过**。
 
-覆盖重点：翻页一致性（整行翻页 / 半行遮罩 / 混合 PDF）、逐页裁边与噪点过滤、EPUB 图片管线、MOBI/AZW3 转换、Markdown 渲染、标注存储与导出、扫描件文字加深。
+覆盖重点：翻页一致性（整行翻页 / 半行遮罩 / 混合 PDF）、逐页裁边与噪点过滤、EPUB 图片管线、MOBI/AZW3 转换、Markdown 渲染、标注存储与导出、扫描件文字加深、PDF 文字流式重排（P0 文字层 / P1 插图混排 / P2 扫描页内置 Tesseract OCR）。
 
 > 全量回归建议用 `run_limited.py` 分批执行，降低低内存机器上的峰值占用：
 >
