@@ -36,6 +36,7 @@ from src.renderers.epub_renderer import EpubRenderer
 from src.renderers.txt_renderer import TxtRenderer
 from src.renderers.markdown_renderer import MarkdownRenderer
 from src.renderers.pdf_reflow_renderer import PdfReflowRenderer
+from src.core.pdf_ocr import create_tesseract_ocr
 from src.ui.annotation_overlay import AnnotationOverlay
 from src.ui.text_annotation_layer import TextAnnotationLayer
 from src.core.annotation_store import (
@@ -213,7 +214,7 @@ class ReaderView(QWidget):
 
         if book.format == "pdf":
             if self._pdf_reflow_enabled:
-                self._renderer = PdfReflowRenderer(self)
+                self._renderer = PdfReflowRenderer(self, ocr_fn=create_tesseract_ocr())
                 self._show_text_mode()
             else:
                 self._renderer = PdfRenderer(self)
@@ -230,6 +231,10 @@ class ReaderView(QWidget):
         else:
             self._show_unsupported_format()
             return
+
+        if isinstance(self._renderer, PdfReflowRenderer):
+            self._renderer.ocr_progress.connect(self._on_ocr_progress)
+            self._renderer.ocr_finished.connect(self._on_ocr_finished)
 
         self._renderer.load(book.file_path)
 
@@ -261,6 +266,28 @@ class ReaderView(QWidget):
             # 文本模式：重建标注叠加层（从存储加载本书标注）
             self._text_annotation_layer.rebuild()
 
+    def _on_ocr_progress(self, done: int, total: int) -> None:
+        """扫描页 OCR 进度：状态栏提示，关键批次顺带刷新重排 HTML。"""
+        window = self.window()
+        statusbar = getattr(window, "statusBar", None)
+        if callable(statusbar):
+            try:
+                statusbar().showMessage(f"正在识别 {done}/{total} 页…")
+            except Exception:  # noqa: BLE001 - 进度提示失败不影响阅读
+                pass
+        if done == total or done % 10 == 0:
+            self._display_epub_full()
+
+    def _on_ocr_finished(self) -> None:
+        """全书 OCR 完成：清理状态栏并做最终刷新。"""
+        window = self.window()
+        statusbar = getattr(window, "statusBar", None)
+        if callable(statusbar):
+            try:
+                statusbar().clearMessage()
+            except Exception:  # noqa: BLE001
+                pass
+        self._display_epub_full()
     def close_book(self) -> None:
         """关闭当前书籍。"""
         # INC-26：关书前取消尚未触发的 settle-snap 防抖（书已清空，定时器不得再触发）

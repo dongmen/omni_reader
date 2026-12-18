@@ -668,6 +668,20 @@ class MainWindow(QMainWindow):
             return
 
         self._reader_view.set_pdf_reflow(checked)
+        if checked:
+            renderer = getattr(self._reader_view, "_renderer", None)
+            if (
+                isinstance(renderer, PdfReflowRenderer)
+                and getattr(renderer, "ocr_started", False)
+                and not getattr(self, "_ocr_cache_notice_shown", False)
+            ):
+                QMessageBox.information(
+                    self,
+                    "扫描页 OCR",
+                    "扫描页首次识别较慢，结果会缓存到 userdata/cache/ocr/，"
+                    "再次打开即可秒开。",
+                )
+                self._ocr_cache_notice_shown = True
         if checked and self._annotate_action.isChecked():
             self._annotate_action.setChecked(False)
         # 重排模式只读：禁用标注模式入口，关闭重排后恢复
