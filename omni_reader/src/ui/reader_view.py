@@ -35,6 +35,7 @@ from src.renderers.pdf_renderer import PdfRenderer
 from src.renderers.epub_renderer import EpubRenderer
 from src.renderers.txt_renderer import TxtRenderer
 from src.renderers.markdown_renderer import MarkdownRenderer
+from src.renderers.pdf_reflow_renderer import PdfReflowRenderer
 from src.ui.annotation_overlay import AnnotationOverlay
 from src.ui.text_annotation_layer import TextAnnotationLayer
 from src.core.annotation_store import (
@@ -45,10 +46,10 @@ from src.ui.annotation_toolbar import CommentDialog
 # 文本模式渲染器集合（QTextBrowser + 标注叠加层 + 虚拟页码）。
 # 新增 Markdown 后，凡是与「EPUB/TXT 文本模式」语义一致的 isinstance 判断，
 # 一律用此元组，避免散落各处逐一补充 MarkdownRenderer。
-TEXT_MODE_RENDERERS = (EpubRenderer, TxtRenderer, MarkdownRenderer)
+TEXT_MODE_RENDERERS = (EpubRenderer, TxtRenderer, MarkdownRenderer, PdfReflowRenderer)
 # 全文一次性渲染（get_full_book_html + setHtml）的渲染器集合。
-# Markdown 复用与 EPUB 完全相同的全文显示路径。
-FULL_HTML_RENDERERS = (EpubRenderer, MarkdownRenderer)
+# Markdown / PDF 文字重排复用与 EPUB 完全相同的全文显示路径。
+FULL_HTML_RENDERERS = (EpubRenderer, MarkdownRenderer, PdfReflowRenderer)
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +148,8 @@ class ReaderView(QWidget):
         self._render_width: int = 0
         # 扫描件文字加深强度（0=关闭，100=完全拉伸）；跨书保持当前选择
         self._pdf_enhance_strength: int = 0
+        # PDF 文字流式重排开关（P0 MVP，路线 A：重排模式只读）
+        self._pdf_reflow_enabled: bool = False
 
         # PDF 按整行翻页：场景坐标行表 (line_top_scene, line_bottom_scene)
         self._pdf_lines: list[tuple[int, int]] = []
@@ -209,8 +212,12 @@ class ReaderView(QWidget):
         self._book = book
 
         if book.format == "pdf":
-            self._renderer = PdfRenderer(self)
-            self._show_pdf_mode()
+            if self._pdf_reflow_enabled:
+                self._renderer = PdfReflowRenderer(self)
+                self._show_text_mode()
+            else:
+                self._renderer = PdfRenderer(self)
+                self._show_pdf_mode()
         elif book.format == "epub":
             self._renderer = EpubRenderer(self)
             self._show_text_mode()
@@ -226,8 +233,8 @@ class ReaderView(QWidget):
 
         self._renderer.load(book.file_path)
 
-        # Markdown 主题色写入全文 HTML，需在构建时应用当前主题（与 EPUB/TXT 一致）
-        if isinstance(self._renderer, MarkdownRenderer):
+        # Markdown / PDF 重排主题色写入全文 HTML，需在构建时应用当前主题
+        if isinstance(self._renderer, (MarkdownRenderer, PdfReflowRenderer)):
             self._renderer.set_theme(self._current_theme)
 
         if isinstance(self._renderer, TEXT_MODE_RENDERERS):
@@ -828,14 +835,38 @@ class ReaderView(QWidget):
         self._current_theme = theme
         # PDF 画布背景同步跟随主题（与底部半行遮罩取同一套颜色）
         self._apply_graphics_view_theme_background(theme)
-        if isinstance(self._renderer, MarkdownRenderer):
-            # Markdown 主题色已写入全文 HTML，需重新生成并刷新
+        if isinstance(self._renderer, (MarkdownRenderer, PdfReflowRenderer)):
+            # Markdown / PDF 重排主题色已写入全文 HTML，需重新生成并刷新
             self._renderer.set_theme(theme)
             self._display_epub_full()
         elif isinstance(self._renderer, TEXT_MODE_RENDERERS):
             self._update_text_line_mask()
         else:
             self._update_pdf_line_mask()
+
+    def set_pdf_reflow(self, enabled: bool) -> None:
+        """切换 PDF 文字流式重排（手动开关），保留当前阅读位置。
+
+        重排模式复用 QTextBrowser 全文管线（路线 A：只读）；关闭时恢复
+        PdfRenderer 的原版分页显示。未打开书籍时只更新开关状态。
+        """
+        self._pdf_reflow_enabled = bool(enabled)
+        book = self._book
+        if book is None or book.format != "pdf" or self._renderer is None:
+            return
+
+        current = self.get_current_page()
+        # 从重排模式（虚拟百分比页码）切回原版分页时，按比例映射回真实页。
+        if isinstance(self._renderer, PdfReflowRenderer):
+            total = max(self._renderer.get_page_count(), 1)
+            current = max(0, min(int(current / 100 * total), total - 1))
+
+        old_renderer = self._renderer
+        old_renderer.close()
+        self.open_book(book, initial_page=current)
+
+        if isinstance(self._renderer, PdfReflowRenderer):
+            self.set_theme(self._current_theme)
 
     def _apply_graphics_view_theme_background(self, theme: str) -> None:
         """设置 PDF 画布（QGraphicsView）背景色，跟随主题并与 PDF 底部半行

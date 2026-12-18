@@ -26,6 +26,7 @@ import pytest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from src.renderers.markdown_renderer import MarkdownRenderer  # noqa: E402
+from src.renderers.pdf_reflow_renderer import PdfReflowRenderer  # noqa: E402
 from src.renderers.epub_renderer import EpubRenderer  # noqa: E402
 from src.renderers.txt_renderer import TxtRenderer  # noqa: E402
 from src.core.book_manager import Book, TocItem  # noqa: E402
@@ -216,5 +217,7 @@ class TestRendererTupleRegression:
         assert MarkdownRenderer in FULL_HTML_RENDERERS
 
     def test_tuples_contain_exactly_expected(self):
-        assert set(TEXT_MODE_RENDERERS) == {EpubRenderer, TxtRenderer, MarkdownRenderer}
-        assert set(FULL_HTML_RENDERERS) == {EpubRenderer, MarkdownRenderer}
+        assert set(TEXT_MODE_RENDERERS) == {
+            EpubRenderer, TxtRenderer, MarkdownRenderer, PdfReflowRenderer,
+        }
+        assert set(FULL_HTML_RENDERERS) == {EpubRenderer, MarkdownRenderer, PdfReflowRenderer}

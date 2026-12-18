@@ -29,6 +29,7 @@ from src.constants import (
 )
 from src.renderers.epub_renderer import EpubRenderer
 from src.renderers.txt_renderer import TxtRenderer
+from src.renderers.pdf_reflow_renderer import PdfReflowRenderer
 from src.core.book_manager import Book, open_book, identify_format
 from src.core.progress_store import load_progress, save_progress, ReadingProgress
 from src.core.history_store import (
@@ -235,6 +236,15 @@ class MainWindow(QMainWindow):
         settings_action.setShortcut(QKeySequence("Ctrl+,"))
         settings_action.triggered.connect(self._on_settings)
         toolbar.addAction(settings_action)
+
+        # PDF 文字流式重排（路线 A：重排模式只读）
+        reflow_action = QAction("重排", self)
+        reflow_action.setToolTip("PDF 文字流式重排（只读）/ 切回原版分页")
+        reflow_action.setCheckable(True)
+        reflow_action.setChecked(False)
+        reflow_action.toggled.connect(self._toggle_pdf_reflow)
+        toolbar.addAction(reflow_action)
+        self._reflow_action = reflow_action
 
         toolbar.addSeparator()
 
@@ -607,7 +617,7 @@ class MainWindow(QMainWindow):
             return
 
         renderer = self._reader_view.get_renderer()
-        is_text_mode = isinstance(renderer, (EpubRenderer, TxtRenderer))
+        is_text_mode = isinstance(renderer, (EpubRenderer, TxtRenderer, PdfReflowRenderer))
 
         if is_text_mode:
             # EPUB/TXT：显示阅读进度百分比（滚动位置）
@@ -647,6 +657,22 @@ class MainWindow(QMainWindow):
         self._annotation_toolbar_action.setVisible(checked)
         # 标注工具条显隐会改变工具栏占用宽度，重新整理溢出折叠
         self._update_toolbar_overflow()
+
+    def _toggle_pdf_reflow(self, checked: bool) -> None:
+        """切换 PDF 文字流式重排（路线 A：重排模式标注只读）。"""
+        book = getattr(self._reader_view, "_book", None) or self._current_book
+        if book is None or book.format != "pdf":
+            if checked:
+                QMessageBox.information(self, "无法重排", "当前书籍不支持重排")
+                self._reflow_action.setChecked(False)
+            return
+
+        self._reader_view.set_pdf_reflow(checked)
+        if checked and self._annotate_action.isChecked():
+            self._annotate_action.setChecked(False)
+        # 重排模式只读：禁用标注模式入口，关闭重排后恢复
+        self._annotate_action.setEnabled(not checked)
+        self._update_page_info()
 
     # ============================================================
     # 工具栏溢出折叠
