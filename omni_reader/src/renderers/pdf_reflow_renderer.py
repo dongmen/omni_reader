@@ -15,6 +15,7 @@ P1 增加正文插图随文混排：抽取模块产出带占位符的 HTML 与�
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import shutil
 import tempfile
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 
 import fitz
+from PIL import Image
 from PyQt6.QtGui import QPixmap
 
 from src.constants import (
@@ -44,6 +46,14 @@ logger = logging.getLogger(__name__)
 # 临时图片根目录（其下再按书哈希分子目录，杜绝跨书串图）。
 # 刻意不同于 EPUB 的 omni_reader_epub_images，避免两类书互相污染。
 _IMAGE_TEMP_ROOT = "omni_reader_reflow_images"
+
+# Qt6 的 QImage/QTextBrowser 不支持 JPEG2000 系列：直接写 .jpx 只会显示破图。
+# 这些格式统一转成 PNG；其余常见格式原生可显示，保持原样写盘。
+_JPEG2000_EXTS = {"jpx", "jp2", "j2k", "jpc", "jpf", "j2c"}
+_QT_NATIVE_IMAGE_EXTS = {
+    "png", "jpg", "jpeg", "bmp", "gif", "webp",
+    "tif", "tiff", "pbm", "pgm", "ppm", "xbm", "xpm",
+}
 
 
 class PdfReflowRenderer(BaseRenderer):
@@ -186,11 +196,58 @@ class PdfReflowRenderer(BaseRenderer):
             logger.warning("创建 PDF 重排临时图片目录失败：%s（%s）", target, exc)
             self._image_temp_dir = None
 
+    @staticmethod
+    def _to_png_bytes(data: bytes) -> Optional[bytes]:
+        """把 Qt 无法解码的图片字节转成 PNG。
+
+        主路径用 PIL（项目已依赖 pillow），失败时用 PyMuPDF 的 Pixmap 兜底；
+        二者都失败时返回 None，由调用方保留原始 bytes/扩展名尽力而为。
+        """
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                # 保留 Alpha；灰度/CMYK 统一转 RGB，PNG 均可无损承载。
+                converted = (
+                    image.convert("RGBA")
+                    if "A" in image.getbands()
+                    else image.convert("RGB")
+                )
+                buffer = io.BytesIO()
+                converted.save(buffer, format="PNG")
+                return buffer.getvalue()
+        except Exception as exc:  # noqa: BLE001 - 转由 PyMuPDF 兜底
+            logger.warning("PIL 转换图片为 PNG 失败，尝试 PyMuPDF：%s", exc)
+
+        try:
+            pixmap = fitz.Pixmap(data)
+            if pixmap.colorspace and pixmap.colorspace.n > 3:
+                pixmap = fitz.Pixmap(fitz.csRGB, pixmap)
+            return pixmap.tobytes("png")
+        except Exception as exc:  # noqa: BLE001 - 最终降级为原始 bytes
+            logger.warning("PyMuPDF 转换图片为 PNG 也失败：%s", exc)
+            return None
+
     def _write_image(self, token: str, data: bytes, ext: str) -> Optional[Path]:
-        """把一张图片写入临时目录，返回绝对路径；失败返回 None。"""
+        """把一张图片写入临时目录，返回绝对路径；失败返回 None。
+
+        JPEG2000 系列（真实书中常见 ext='jpx'）必须先转 PNG，否则 Qt6 加载
+        出来只是破图图标。PNG/JPEG 等 Qt 原生格式原样写盘，避免无谓开销。
+        """
         if self._image_temp_dir is None:
             return None
-        safe_ext = "".join(ch for ch in str(ext).lower() if ch.isalnum()) or "png"
+
+        raw_ext = str(ext).lower().lstrip(".")
+        safe_ext = "".join(ch for ch in raw_ext if ch.isalnum())
+        if raw_ext in _JPEG2000_EXTS or raw_ext not in _QT_NATIVE_IMAGE_EXTS:
+            png_data = self._to_png_bytes(data)
+            if png_data is not None:
+                data, safe_ext = png_data, "png"
+            else:
+                # 两条转换路径都失败：保留原始 bytes 与扩展名，尽力而为。
+                if not safe_ext:
+                    safe_ext = "png"
+        if not safe_ext:
+            safe_ext = "png"
+
         index = token.strip("%").split("_")[-1] or "0"
         try:
             self._image_temp_dir.mkdir(parents=True, exist_ok=True)
