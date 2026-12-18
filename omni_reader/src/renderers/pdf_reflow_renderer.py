@@ -47,6 +47,7 @@ from src.core.pdf_text_extractor import (
     build_error_html,
     build_reflow_elements,
     build_reflow_elements_from_blocks,
+    extract_pdf_blocks,
     ocr_page_to_blocks,
     page_has_text_layer,
     wrap_reflow_html,
@@ -690,7 +691,12 @@ class PdfReflowRenderer(BaseRenderer):
             return
         try:
             if self._ocr_blocks_by_page:
-                blocks: list[dict[str, Any]] = []
+                # 混合 PDF：原生文字页仍走 get_text("dict")，OCR 页只取缓存块。
+                blocks: list[dict[str, Any]] = [
+                    block
+                    for block in extract_pdf_blocks(self._doc)
+                    if block.get("page") not in self._ocr_blocks_by_page
+                ]
                 for page_index in sorted(self._ocr_blocks_by_page):
                     blocks.extend(self._ocr_blocks_by_page[page_index])
                 html_with_tokens, images = build_reflow_elements_from_blocks(
