@@ -1864,7 +1864,14 @@ except Exception:
 - **实现**：新增 `src/core/pdf_text_extractor.py`（不依赖 Qt：`has_text_layer` 探测、`extract_pdf_blocks` 行级抽取、`build_reflow_html` 按字号中位数分级 h2/h3 + 按行距/句末标点合并段落 + 跨页 `<hr>` + 三套主题 CSS + `html.escape`）、`src/renderers/pdf_reflow_renderer.py`（对齐 MarkdownRenderer，补全 BaseRenderer 抽象方法、TOC 建树、set_font/set_theme 重建）。`reader_view.py` 把新渲染器加入 `TEXT_MODE_RENDERERS`/`FULL_HTML_RENDERERS`（复用 `_display_epub_full()`，零新增显示路径），新增 `set_pdf_reflow` 并按比例映射虚拟页码↔真实页保留阅读位置；`main_window.py` 加 checkable「重排」action，进入重排自动取消并禁用标注入口（路线 A）。
 - **验证**：专项 `test_pdf_reflow.py` 9 项；独立 QA 增量 116、全量 **485/485**、4/4 变异拦截、真实场景 44/44；打包后解 PYZ 核验新模块与符号入包。扫描版当前显示"OCR 将在后续版本支持"提示。
 - **后续分期**：P1 图片/目录跳转/搜索体验补齐；P2 扫描页 Tesseract OCR（按页自动分流：有文字层直接抽、无则 OCR，共用同一套排版管线；OCR 置信低时保留原页位图兜底）；P3 重排态标注（需 rectmap 屏幕↔原文坐标映射，本期明确不做）。已知边界：字号分级依赖字体一致性、多栏/表格版式顺序可能错乱（MVP 不做版式还原）。
-- **状态**：✅ P0 已实现并打包测试版，待用户实测；P1/P2/P3 未排期。
+- **状态**：✅ P0 已实现、用户实测通过、已合并 master 并 push（138e04a）。
+
+**FEAT-REFLOW-P1（2026-12-18，分支 feat-reflow-images，commit f237607）｜ 插图随文混排**
+
+- **需求**：用户实测 P0 后反馈"文件中的图片不能在重排时正常显示"，确认走方案 1——插图按原位置混排进文字流（非每段附原页缩略图）。根因：P0 的 `extract_pdf_blocks` 只收 type==0 文本块，`type==1` 图片块被跳过，HTML 里根本没有 `<img>`。
+- **实现**：`extract_pdf_blocks` 收集图片块（image/ext/width/height/bbox，宽或高 <8px 装饰图过滤）；新增 `build_reflow_elements` 把文本行与图片按 (page, bbox.y, bbox.x) 统一排序，图片输出占位符 `%%OMNI_IMG_n%%`（在 html.escape 之后插入，不被转义破坏）+ `<div class="pdf-reflow-figure">`，`build_reflow_html` 保留 P0 纯文字包装。渲染器照搬 EPUB 的按书哈希隔离临时目录（独立根 `omni_reader_reflow_images`，防与 EPUB 串图）、每次 load 清空重建、close rmtree；占位符替换为 `file:///` 绝对路径；CSS `img{max-width:100%;height:auto}` 随窗口自适应。写图失败降级 alt 文字不崩，主题/字号切换复用已写盘图片。
+- **验证**：新增 `test_pdf_reflow_images.py` 6 项；独立 QA 增量 122、全量 **491/491**、4/4 变异拦截（过滤阈值/图文排序/路径替换/close 清理）、真实边界 8/8（含按书 sha256 隔离、写盘异常降级、主题重建图片不失效）。注：PyMuPDF 会重编码源 PNG（字节 hash 变），属 fitz 行为非缺陷。打包后解 PYZ 核验 `build_reflow_elements`/`_write_image` 等 6 个新符号入包。
+- **状态**：✅ P1 图片已实现并打包测试版，待用户实测；尚未合并 master。P2 扫描页 OCR、P3 重排态标注仍未排期。
 
 ---
 
