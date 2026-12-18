@@ -1871,7 +1871,15 @@ except Exception:
 - **需求**：用户实测 P0 后反馈"文件中的图片不能在重排时正常显示"，确认走方案 1——插图按原位置混排进文字流（非每段附原页缩略图）。根因：P0 的 `extract_pdf_blocks` 只收 type==0 文本块，`type==1` 图片块被跳过，HTML 里根本没有 `<img>`。
 - **实现**：`extract_pdf_blocks` 收集图片块（image/ext/width/height/bbox，宽或高 <8px 装饰图过滤）；新增 `build_reflow_elements` 把文本行与图片按 (page, bbox.y, bbox.x) 统一排序，图片输出占位符 `%%OMNI_IMG_n%%`（在 html.escape 之后插入，不被转义破坏）+ `<div class="pdf-reflow-figure">`，`build_reflow_html` 保留 P0 纯文字包装。渲染器照搬 EPUB 的按书哈希隔离临时目录（独立根 `omni_reader_reflow_images`，防与 EPUB 串图）、每次 load 清空重建、close rmtree；占位符替换为 `file:///` 绝对路径；CSS `img{max-width:100%;height:auto}` 随窗口自适应。写图失败降级 alt 文字不崩，主题/字号切换复用已写盘图片。
 - **验证**：新增 `test_pdf_reflow_images.py` 6 项；独立 QA 增量 122、全量 **491/491**、4/4 变异拦截（过滤阈值/图文排序/路径替换/close 清理）、真实边界 8/8（含按书 sha256 隔离、写盘异常降级、主题重建图片不失效）。注：PyMuPDF 会重编码源 PNG（字节 hash 变），属 fitz 行为非缺陷。打包后解 PYZ 核验 `build_reflow_elements`/`_write_image` 等 6 个新符号入包。
-- **状态**：✅ P1 图片已实现并打包测试版，待用户实测；尚未合并 master。P2 扫描页 OCR、P3 重排态标注仍未排期。
+- **状态**：✅ P1 图片已实现（初测发现 jpx 裂图，见下方 FEAT-REFLOW-P1-FIX）；尚未合并 master。P2 扫描页 OCR、P3 重排态标注仍未排期。
+
+**FEAT-REFLOW-P1-FIX（2026-12-18，commit 30a4b01）｜ JPEG2000 插图裂图修复**
+
+- **缺陷**：P1 图片版用户实测插图显示破图图标。根因：真实书插图为 JPEG2000（`ext='jpx'`），Qt6 的 QImage/QTextBrowser 不支持该格式（实测 `QImage(.jpx).isNull()==True`），而当时实现把 bytes 原样写 `.jpx`。此前 QA 用 PNG 合成图，**未覆盖真实图片编码——测试盲区**。
+- **修复**：`pdf_reflow_renderer.py` 新增 `_to_png_bytes()`（PIL 转 PNG 主路径，保留 Alpha；`fitz.Pixmap.tobytes("png")` 兜底），`_write_image()` 对 jpx/jp2/j2k/jpc/jpf/j2c 及未知格式归一化为 PNG，Qt 原生格式原样写盘。
+- **验证**：新增 `test_pdf_reflow_image_formats.py` 7 项，用真实 JPEG2000 字节做端到端断言（写盘 .png + QImage 可加载 + QTextBrowser 像素级对照破图 + 灰度/Alpha + 原生格式不误转）。独立 QA：全量 **498/498**、变异关闭转换后 5 FAIL、**真实书 431 页 330 张图全部可加载/0 失败/无 jpx 残留**。
+- **教训（流程改进）**：图片/字体等"格式兼容性"功能，测试不能只用合成的标准格式，必须纳入用户真实文件的编码类型（本例 jpx）；且断言要验证**最终渲染结果**（像素级/QImage 可加载），不能只验 HTML 字符串与文件存在。
+- **状态**：✅ 已修复并打包测试版待用户实测；尚未合并 master。
 
 ---
 
