@@ -4,7 +4,8 @@
 
 1. ``create_tesseract_ocr(tesseract_cmd=...)`` 显式传入；
 2. 环境变量 ``OMNI_TESSERACT_CMD``；
-3. 系统 PATH 中的 ``tesseract``。
+3. 随包内置引擎 :func:`default_tesseract_cmd`（vendor/tesseract 或打包目录）；
+4. 系统 PATH 中的 ``tesseract``。
 
 设计约束：
 
@@ -21,11 +22,46 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sys
+from pathlib import Path
 from typing import Any, Callable
 
 from src.constants import OCR_DEFAULT_DPI, OCR_DEFAULT_LANG
 
 logger = logging.getLogger(__name__)
+
+
+def default_tesseract_cmd() -> tuple[str | None, str | None]:
+    """定位随项目分发的内置 Tesseract 引擎与 tessdata 目录。
+
+    返回 ``(tesseract 可执行文件绝对路径, tessdata 目录绝对路径)``；找不到时
+    返回 ``(None, None)``。只做路径存在性校验，不探测版本、不导入 pytesseract。
+
+    - **源码运行**：从本文件回溯两级到 ``omni_reader/``，拼 ``vendor/tesseract``。
+    - **打包运行**（PyInstaller onedir）：数据文件随 exe 分发，PyInstaller 6.x
+      会把 datas 收进 ``_internal``。因此同时尝试 ``sys.executable`` 的同级
+      目录、其 ``_internal`` 子目录，以及 ``sys._MEIPASS``（6.x 下即
+      ``_internal``）；任一处存在即用。
+    """
+    exe_name = "tesseract.exe" if os.name == "nt" else "tesseract"
+
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.append(exe_dir / "tesseract")
+        candidates.append(exe_dir / "_internal" / "tesseract")
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "tesseract")
+    else:
+        project_root = Path(__file__).resolve().parents[2]
+        candidates.append(project_root / "vendor" / "tesseract")
+
+    for base in candidates:
+        exe = base / exe_name
+        if exe.exists():
+            return str(exe.resolve()), str((base / "tessdata").resolve())
+    return None, None
 
 
 def _coerce_pil_image(image: Any) -> Any:
@@ -88,11 +124,13 @@ def create_tesseract_ocr(
 
     返回的 callable 内部 lazy import pytesseract；无二进制时返回 ``[]`` 而不是抛错。
     """
-    command = (
-        tesseract_cmd
-        or os.environ.get("OMNI_TESSERACT_CMD")
-        or shutil.which("tesseract")
-    )
+    # 显式参数 > 环境变量 > 内置引擎 > 系统 PATH；保证用户可用自己的引擎覆盖。
+    command = tesseract_cmd or os.environ.get("OMNI_TESSERACT_CMD")
+    tessdata_dir: str | None = None
+    if not command:
+        command, tessdata_dir = default_tesseract_cmd()
+    if not command:
+        command = shutil.which("tesseract")
 
     def _ocr(image: Any) -> list[dict[str, Any]]:
         try:
@@ -104,6 +142,16 @@ def create_tesseract_ocr(
         if command:
             pytesseract.pytesseract.tesseract_cmd = command
 
+        # 注入自带语言包目录。用 TESSDATA_PREFIX 子进程环境变量而非 config 的
+        # --tessdata-dir：pytesseract 0.3.13 在 Windows 用 shlex.split(posix=False)，
+        # 会把带引号的路径原样（含引号字符）传给 tesseract 导致找不到语言包；
+        # 环境变量对含空格路径也安全。pytesseract 以 os.environ 启动子进程，
+        # 这里临时设置并在调用后恢复，避免污染进程环境。
+        prefix_key = "TESSDATA_PREFIX"
+        old_prefix = os.environ.get(prefix_key)
+        had_prefix = prefix_key in os.environ
+        if tessdata_dir:
+            os.environ[prefix_key] = str(tessdata_dir)
         try:
             data = pytesseract.image_to_data(
                 _coerce_pil_image(image),
@@ -116,6 +164,12 @@ def create_tesseract_ocr(
                 "Tesseract OCR 失败（lang=%s, cmd=%s）：%s", lang, command or "PATH", exc
             )
             return []
+        finally:
+            if tessdata_dir:
+                if had_prefix:
+                    os.environ[prefix_key] = old_prefix  # type: ignore[assignment]
+                else:
+                    os.environ.pop(prefix_key, None)
 
         groups: dict[tuple[int, int, int], dict[str, Any]] = {}
         words = data.get("text") or []

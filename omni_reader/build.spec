@@ -26,9 +26,17 @@ mobi_datas, mobi_binaries, mobi_hiddenimports = collect_all('mobi')
 # 因此显式 collect_all('imghdr') 将其整体打进包体，确保运行时 `import imghdr` 可解析。
 imghdr_datas, imghdr_binaries, imghdr_hiddenimports = collect_all('imghdr')
 
+# --- 内置 Tesseract OCR 运行时（扫描版 PDF 中文识别）---
+# 整个 vendor/tesseract 目录按 datas 收集到 tesseract/ 下。tesseract.exe 依赖
+# 同目录 DLL 与 tessdata/ 语言包，均由 exe 运行时动态加载，PyInstaller 无需
+# 分析它们的导入，故作为 datas（而非 binaries）平铺即可。PyInstaller 6.x
+# onedir 会把 datas 落到 _internal/tesseract/。
+tesseract_datas = [('vendor/tesseract', 'tesseract')]
+
 # Merge all collected items
 all_datas = (
     pyqt6_datas + pyqt6_qt6_datas + pyqt6_sip_datas + mobi_datas + imghdr_datas
+    + tesseract_datas
 )
 all_binaries = (
     pyqt6_binaries + pyqt6_qt6_binaries + pyqt6_sip_binaries
@@ -36,7 +44,7 @@ all_binaries = (
 )
 all_hiddenimports = (
     pyqt6_hiddenimports + pyqt6_qt6_hiddenimports + pyqt6_sip_hiddenimports
-    + mobi_hiddenimports + imghdr_hiddenimports
+    + mobi_hiddenimports + imghdr_hiddenimports + ['pytesseract']
 )
 
 # Additional hidden imports that collect_all might miss
