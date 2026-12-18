@@ -37,7 +37,8 @@
 | 混合 PDF 底部遮罩（`test_mixed_pdf_mask.py`，INC-18） | 7 | 7 | 0 | PASS |
 | 裁边护栏与渲染防护（`test_crop_sanity_and_render_guard.py`，INC-29） | 9 | 9 | 0 | PASS |
 | 边缘暗度占比裁边（`test_crop_edge_ink.py`，INC-31） | 8 | 8 | 0 | PASS |
-| **总计** | **476** | **476** | **0** | PASS |
+| PDF 文字流式重排（`test_pdf_reflow.py`，P0 MVP） | 9 | 9 | 0 | PASS |
+| **总计** | **485** | **485** | **0** | PASS |
 
 全部 272 项测试通过。2026-08-26 起随标注功能（标注模式 + 双渲染路径 + 标注列表/导出）与竖屏适配（工具条「⋯」溢出折叠、标注工具条内部横向滚动）新增 `test_annotation_ui` / `test_annotation_text` / `test_annotation_exporter` / `test_annotation_store` / `test_toolbar_overflow` / `test_annotation_toolbar_scroll` / `test_pdf_lines_lazy` 共 73 项；另 `test_omni_reader` 与 `test_page_turn_consistency` 各增 4/1 项；全套 263/263 通过。2026-08-21 起新增/扩展用例：A+B 裁边修复新增 `test_compute_page_crop_filters_stray_left_noise` / `test_get_crop_rect_per_page_safety_net` / `test_crop_content_density_constants` 及 QA 补充的 `test_compute_page_crop_threshold_axis_orientation`（4 项，落 `test_omni_reader.py`）；半行修复 (`8c820a9`) 新增 `TestLastLineNotOverHidden` / `TestScannedNextPageSnap`（2 项，落 `test_page_turn_consistency.py`）。2026-08-24 进一步扩展（`1aa4bf5`，真实使用场景）：新增 `TestHalfLineFreeScrollFixes` 4 项——`test_free_scroll_settle_snaps_to_line`（自由滚动停止后 settle-snap 对齐）、`test_snap_scanned_top_anchored_to_page`（扫描版按当前页顶锚定）、`test_mixed_doc_next_page_uses_scanned_path`（混合文档停在扫描页走扫描路径）、`test_free_scroll_settle_text_mode_snaps_up`（文字模式向上 snap）；并调整 `test_next_on_last_page_goes_to_maximum` 落点 1504→1496（`next_page` 按当前页分支后扫描版走页顶网格）。**2026-08-28 扫描版行高修复迭代**：新增 `tests/test_scanned_line_detection.py`（11 项）——自相关基频检测在 dpr=1/2 下对 16/20/24/28pt 场景行距精确反推、估算优先真实行高、`next_page` 首行对齐；并实证发现并修复两个残留缺陷：**INC-16（缓存污染）**——锚定页未渲染时借用他页行高写入锚定页缓存，混合行高文档首行对齐永久错（实证：页0=20/页1=40，页1 渲染后仍返回 20）；**INC-17（谐波/紧排误判）**——自相关取全局最大峰 + 搜索下界过高，紧排场景行高成倍高估（实证：10px/dpr=2 旧实现检测 60，应为 10）。两缺陷均已修复并补回归测试（`test_estimate_cache_not_poisoned_by_other_page` / `test_detect_tight_lines_not_harmonic`）。**2026-08-31 EPUB 精确翻页（INC-19）**：EPUB 的 ←/→ 整页翻动由「整屏滚动 + snap 倒退」改为**精确前进**（`_text_precise_forward_top` / `_text_precise_backward_top`，对齐真实视觉行行顶、单次 `setValue` 不倒退、与上一屏零重叠），消除用户实测的「倒退一行」重叠加；文本底部遮罩同步由均匀行高取模改为按真实视觉行计算（`_text_bottom_partial`）。新增 `tests/test_epub_precise_page_turn.py`（27 项）覆盖精确落点 / 不倒退 / 零重叠 / 无遗漏 / 前进后退可逆 / 遮罩精度 / 取不到行信息回退路径；`test_page_turn_consistency.py` 同步校正为 103 项（含 ←/→ 翻页 + ↑/↓ 逐行路由）。全套现 441/441 通过（2026-09-08 实测，56 批 `run_limited --batch 8`，含 INC-24/25/26/18 修复新增的 48 项）。**2026-09-08 混合 PDF 底部遮罩（INC-18）**：`_update_pdf_line_mask` 分流改按页判定、遮罩至多两段且永不跨越页边界，新增 `tests/test_mixed_pdf_mask.py`（7 项）；变异验证 4 处全部被杀；开发期曾由护栏 `test_last_line_not_over_hidden` 抓住"无 `_page_layouts` 时遮罩误隐藏"回归并即时修复（退化旧文字路径）。独立 QA 复验（2026-09-08）：代码/测试审查、定向复跑、4 处自设变异全杀（partial 语义反转 / 单段次图元不隐藏 / clip 判断反转 / 下页判定取反）、回归抽查 15 项，路由判定 NoOne；复验提出"连续扫描页跨页遮罩可能越界"登记为 INC-28（P3 观察项）。含原历史失败项 `test_epub_renderer_html_safety`（已于 2026-07-31 修复，详见 [§5 已知问题](#5-已知问题)）。独立 QA 变异验证：`TestHalfLineFreeScrollFixes` 4 用例改回旧实现均 FAIL，确认有效拦回归。
 
@@ -85,7 +86,8 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 | `tests/test_pdf_enhance.py` | 18 | 18 | 0 | 扫描件文字加深：分位色阶 LUT、强度混合、正常/空白/彩色页跳过、Qt 色彩表像素落点、合成褪色 PDF 端到端对比度提升、缓存键与强度夹紧 |
 | `tests/test_crop_sanity_and_render_guard.py` | 9 | 9 | 0 | 裁边护栏与渲染防护（INC-29）：右缘竖线页宽度轴裁边归零、正常页裁边不变、纵向裁边不被误伤（下方大段空白页仍裁底）、空 QImage 返回空数组、退化裁边仍整页渲染不超像素上限、渲染像素上限常量、单页渲染异常不中断滚动循环 |
 | `tests/test_crop_edge_ink.py` | 8 | 8 | 0 | 边缘暗度占比判据（INC-31）：纸底带左右裁边越过、关闭判据退化旧行为、淡墨 90/150/175/190 正文保留、锚点变异检出、护栏不误清零 |
-| **合计** | **476** | **476** | **0** | 23 个测试文件，2026-12-18 实测全通过 |
+| `tests/test_pdf_reflow.py` | 9 | 9 | 0 | PDF 文字流式重排（P0 MVP）：文字层探测（有/无）、行级抽取与 HTML 转义、字号标题分级、扫描版提示、全文管线归属、主题重建、目录树与页文本 |
+| **合计** | **485** | **485** | **0** | 24 个测试文件，2026-12-18 实测全通过 |
 
 ---
 
@@ -279,6 +281,16 @@ cd omni_reader && QT_QPA_PLATFORM=offscreen venv/Scripts/python.exe -m pytest te
 - **淡墨护栏**：正文灰度 90/150/175/190 时裁边正常，不误当纸底（灰度 200~210 极淡墨为已知边界，见 TDD INC-31）
 - **变异检出**：锚点降到 0（无像素算暗）时纸底重新被当内容，测试 FAIL 拦下
 - **护栏不误清零**：纸底带页 keep_w 达标、左右裁边照常生效，不触发 INC-29 护栏
+
+### 4.12 PDF 文字流式重排（`test_pdf_reflow.py`，9 项，全部通过）
+
+- **文字层探测**：有文字层 PDF → `has_text_layer=True`；空白/扫描页 → False 并返回含「扫描/OCR」的友好提示 HTML
+- **抽取与转义**：行级抽取保留字号与 bbox；`&<>` 正确转义为 `&amp;/&lt;/&gt;`，无裸标签注入
+- **标题分级**：字号 ≥ 中位数 1.5/1.25 倍分别包进 `<h2>/<h3>`，正文为 `<p>`，跨页插 `<hr>`
+- **管线归属**：`PdfReflowRenderer` 同时进入 `TEXT_MODE_RENDERERS` / `FULL_HTML_RENDERERS`，直接复用 `_display_epub_full()`
+- **主题重建**：light/dark/sepia 三套 CSS，`set_theme('dark')` 后 HTML 变化
+- **目录与页文本**：`get_toc()` 转 0-indexed 并建树、`get_page_text()` 越界返回空、全文单页 `jump_to_position` 返回 0
+- **独立验收（2026-12-18）**：增量 116 passed、全量 **485/485**；4/4 变异验证均被测试拦截（扫描兜底/标题阈值/管线归属/主题重建各 1 项 FAIL）；真实场景边界 44/44 PASS（含 `set_pdf_reflow` 往返、重排只读标注门控、加载失败容错）。打包后解 PYZ 核验 `src.core.pdf_text_extractor` / `src.renderers.pdf_reflow_renderer` 模块及 `set_pdf_reflow` / `_toggle_pdf_reflow` 等符号均已进入 exe。
 
 ---
 

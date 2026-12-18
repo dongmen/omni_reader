@@ -1857,6 +1857,15 @@ except Exception:
 - **已知边界**：灰度 200~210 的极淡墨正文会被误判为纸底（测试以 ≤190 为护栏）；当前样书无该形态，未来遇到极淡墨扫描件需重调锚点。
 - **状态**：✅ 已修复（v1.10）。
 
+**FEAT-REFLOW（v1.11 设计决策，2026-12-18，commit 96620c9）｜ PDF 横向文字流式重排 P0 MVP（手动开关，只读）**
+
+- **需求边界（用户逐问确认）**：形态=文字流式重排（非拉伸/旋转）；设备=PC 宽窗口为主；扫描页=要支持但需 OCR；标注=路线 A 重排只读；触发=手动开关。研究分支 `research-pdf-reflow-landscape`。
+- **关键研究结论**：KOReader 的 PDF reflow 实为 k2pdfopt **位图**重排（产出新位图、不可选中），并非文字流式；OCR 用 Tesseract 仅服务于选词/词典，不产生文本流；真正文字流式的 Crengine 依赖 C++ 引擎无法移植。故**不照搬 KOReader**，改走"PyMuPDF 抽文字 → HTML → 复用项目已有 EPUB/TXT/Markdown 的 `QTextBrowser` 全文管线"路线。
+- **实现**：新增 `src/core/pdf_text_extractor.py`（不依赖 Qt：`has_text_layer` 探测、`extract_pdf_blocks` 行级抽取、`build_reflow_html` 按字号中位数分级 h2/h3 + 按行距/句末标点合并段落 + 跨页 `<hr>` + 三套主题 CSS + `html.escape`）、`src/renderers/pdf_reflow_renderer.py`（对齐 MarkdownRenderer，补全 BaseRenderer 抽象方法、TOC 建树、set_font/set_theme 重建）。`reader_view.py` 把新渲染器加入 `TEXT_MODE_RENDERERS`/`FULL_HTML_RENDERERS`（复用 `_display_epub_full()`，零新增显示路径），新增 `set_pdf_reflow` 并按比例映射虚拟页码↔真实页保留阅读位置；`main_window.py` 加 checkable「重排」action，进入重排自动取消并禁用标注入口（路线 A）。
+- **验证**：专项 `test_pdf_reflow.py` 9 项；独立 QA 增量 116、全量 **485/485**、4/4 变异拦截、真实场景 44/44；打包后解 PYZ 核验新模块与符号入包。扫描版当前显示"OCR 将在后续版本支持"提示。
+- **后续分期**：P1 图片/目录跳转/搜索体验补齐；P2 扫描页 Tesseract OCR（按页自动分流：有文字层直接抽、无则 OCR，共用同一套排版管线；OCR 置信低时保留原页位图兜底）；P3 重排态标注（需 rectmap 屏幕↔原文坐标映射，本期明确不做）。已知边界：字号分级依赖字体一致性、多栏/表格版式顺序可能错乱（MVP 不做版式还原）。
+- **状态**：✅ P0 已实现并打包测试版，待用户实测；P1/P2/P3 未排期。
+
 ---
 
 *文档结束。如有调整请联系架构师高见远。*
