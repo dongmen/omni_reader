@@ -25,6 +25,8 @@ from src.constants import (
     CROP_SAFETY_MARGIN,
     CROP_MIN_CONTENT_RATIO,
     CROP_MIN_CONTENT_PIXELS,
+    CROP_EDGE_INK_ANCHOR,
+    CROP_EDGE_INK_RATIO,
     CROP_MIN_KEEP_WIDTH_RATIO,
     CROP_CACHE_VERSION,
     MAX_RENDER_HEIGHT_PX,
@@ -213,17 +215,31 @@ class CropWorker(QThread):
                 bottom = min(height, row + 1 + margin)
                 break
 
-        # 从左边扫描：该列非白像素数达到阈值才认定为内容
+        # 左/右缘"内容列"判定（INC-31）：
+        # 仅满足非白密度还不够——扫描页左/右缘的浅色纸底/装订阴影（灰度 230~245）
+        # 也全是"非白"像素，会把裁边起点锁死在页边。真文字即使偏淡（灰度 <=210）
+        # 也必有相当比例的像素明显深于纸底，故再加一道"暗度占比"判定：
+        #   cnt(gray < CROP_EDGE_INK_ANCHOR) / cnt(gray < threshold) >= CROP_EDGE_INK_RATIO
+        # 占比不足的列判为纸底带，跳过继续向内扫描。此判据只作用于左右边缘。
+        def _is_content_column(col: int) -> bool:
+            col_pixels = gray[:, col]
+            nonwhite = int(np.count_nonzero(col_pixels < threshold))
+            if nonwhite < min_content_col:
+                return False
+            dark = int(np.count_nonzero(col_pixels < CROP_EDGE_INK_ANCHOR))
+            return dark >= CROP_EDGE_INK_RATIO * nonwhite
+
+        # 从左边扫描
         left = 0
         for col in range(width):
-            if np.count_nonzero(gray[:, col] < threshold) >= min_content_col:
+            if _is_content_column(col):
                 left = max(0, col - margin)
                 break
 
         # 从右边扫描
         right = width
         for col in range(width - 1, -1, -1):
-            if np.count_nonzero(gray[:, col] < threshold) >= min_content_col:
+            if _is_content_column(col):
                 right = min(width, col + 1 + margin)
                 break
 
