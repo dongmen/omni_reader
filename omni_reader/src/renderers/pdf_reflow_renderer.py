@@ -1,8 +1,12 @@
-"""OmniReader Lite - PDF 文字流式重排渲染器（P0 MVP，只读）。
+"""OmniReader Lite - PDF 文字流式重排渲染器（P0/P1，只读）。
 
 复用 EPUB/Markdown 的全文 HTML 管线：``load()`` 时把 PDF 文字层抽取并重组为
 带主题 CSS 的 HTML，由 ``ReaderView._display_epub_full()`` 一次性交给
 ``QTextBrowser.setHtml()`` 显示，从而在 PC 宽窗口下连续阅读。
+
+P1 增加正文插图随文混排：抽取模块产出带占位符的 HTML 与图片清单，本渲染器
+把图片写到按书哈希隔离的临时目录，再把占位符替换为 ``file:///`` 绝对地址。
+字体/主题重建时复用已写盘图片，不重复写盘；关闭书籍时清理临时目录。
 
 接口严格对齐 :class:`MarkdownRenderer`，并实现 :class:`BaseRenderer` 的全部
 抽象方法。扫描版（无文字层）由底层抽取模块给出友好提示，不做 OCR（P2）。
@@ -10,7 +14,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Optional
 
 import fitz
@@ -26,12 +34,16 @@ from src.constants import (
 from src.core.book_manager import TocItem
 from src.core.pdf_text_extractor import (
     build_error_html,
-    build_reflow_html,
+    build_reflow_elements,
     wrap_reflow_html,
 )
 from src.renderers.base_renderer import BaseRenderer
 
 logger = logging.getLogger(__name__)
+
+# 临时图片根目录（其下再按书哈希分子目录，杜绝跨书串图）。
+# 刻意不同于 EPUB 的 omni_reader_epub_images，避免两类书互相污染。
+_IMAGE_TEMP_ROOT = "omni_reader_reflow_images"
 
 
 class PdfReflowRenderer(BaseRenderer):
@@ -45,17 +57,21 @@ class PdfReflowRenderer(BaseRenderer):
         self._font_family: str = DEFAULT_FONT_FAMILY
         self._font_size: int = DEFAULT_FONT_SIZE
         self._theme: str = THEME_LIGHT
+        self._image_temp_dir: Optional[Path] = None
+        # 占位符 token -> 已写入磁盘的图片路径；set_font/set_theme 时复用。
+        self._image_paths: dict[str, Path] = {}
 
     # ============================================================
     # BaseRenderer 接口实现
     # ============================================================
 
     def load(self, file_path: str) -> None:
-        """打开 PDF，抽取文字层并构建重排 HTML。
+        """打开 PDF，抽取文字/图片并构建重排 HTML。
 
         任何异常都只在页面内写入错误提示，不向外抛出，避免阅读区崩溃。
         """
         self._file_path = file_path
+        self._prepare_image_dir()
         try:
             if self._doc is not None:
                 self._doc.close()
@@ -97,13 +113,14 @@ class PdfReflowRenderer(BaseRenderer):
         return 0
 
     def close(self) -> None:
-        """释放 fitz 文档与缓存状态。"""
+        """释放 fitz 文档、缓存状态与临时图片目录。"""
         if self._doc is not None:
             try:
                 self._doc.close()
             except Exception:  # noqa: BLE001 - 关闭失败不应影响切换阅读器
                 pass
             self._doc = None
+        self._cleanup_image_dir()
         self._full_html = ""
         self._file_path = ""
 
@@ -127,11 +144,70 @@ class PdfReflowRenderer(BaseRenderer):
         self._build_html()
 
     # ============================================================
-    # 内部方法
+    # 内部方法：图片资源管理
+    # ============================================================
+
+    @staticmethod
+    def _image_dir_key(file_path: str) -> str:
+        """按源文件路径生成稳定的临时目录名（路径哈希前 16 位）。"""
+        try:
+            raw = str(Path(file_path).resolve())
+        except Exception:
+            raw = str(file_path)
+        return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+    def _cleanup_image_dir(self) -> None:
+        """删除本书专属的临时图片目录并清空路径映射。"""
+        if self._image_temp_dir is not None:
+            try:
+                if self._image_temp_dir.exists():
+                    shutil.rmtree(self._image_temp_dir)
+            except Exception as exc:  # noqa: BLE001 - 清理失败不应阻断关书
+                logger.warning(
+                    "清理 PDF 重排临时图片目录失败：%s（%s）",
+                    self._image_temp_dir, exc,
+                )
+            self._image_temp_dir = None
+        self._image_paths = {}
+
+    def _prepare_image_dir(self) -> None:
+        """每次加载清空并重建按书隔离的临时图片目录。"""
+        self._cleanup_image_dir()
+        target = Path(tempfile.gettempdir())
+        try:
+            target = (
+                target
+                / _IMAGE_TEMP_ROOT
+                / self._image_dir_key(self._file_path)
+            )
+            target.mkdir(parents=True, exist_ok=True)
+            self._image_temp_dir = target
+        except Exception as exc:  # noqa: BLE001 - 目录失败时降级为无图
+            logger.warning("创建 PDF 重排临时图片目录失败：%s（%s）", target, exc)
+            self._image_temp_dir = None
+
+    def _write_image(self, token: str, data: bytes, ext: str) -> Optional[Path]:
+        """把一张图片写入临时目录，返回绝对路径；失败返回 None。"""
+        if self._image_temp_dir is None:
+            return None
+        safe_ext = "".join(ch for ch in str(ext).lower() if ch.isalnum()) or "png"
+        index = token.strip("%").split("_")[-1] or "0"
+        try:
+            self._image_temp_dir.mkdir(parents=True, exist_ok=True)
+            path = (self._image_temp_dir / f"img_{index}.{safe_ext}").resolve()
+            path.write_bytes(data)
+        except Exception as exc:  # noqa: BLE001 - 单图失败降级为 alt 文字
+            logger.warning("写入 PDF 重排临时图片失败：%s（%s）", token, exc)
+            return None
+        self._image_paths[token] = path
+        return path
+
+    # ============================================================
+    # 内部方法：HTML 构建
     # ============================================================
 
     def _build_html(self) -> None:
-        """依据当前文档与字体/主题设置重建全文 HTML。"""
+        """依据当前文档与字体/主题设置重建全文 HTML 与图片地址。"""
         if self._doc is None:
             self._full_html = wrap_reflow_html(
                 '<div class="pdf-reflow-notice">PDF 尚未加载，无法重排。</div>',
@@ -141,9 +217,27 @@ class PdfReflowRenderer(BaseRenderer):
             )
             return
         try:
-            self._full_html = build_reflow_html(
-                self._doc, self._font_family, self._font_size, self._theme
+            html_with_tokens, images = build_reflow_elements(
+                self._doc,
+                self._file_path,
+                self._font_family,
+                self._font_size,
+                self._theme,
             )
+            for token, data, ext in images:
+                path = self._image_paths.get(token)
+                if path is None or not path.exists():
+                    # set_font/set_theme 重建时复用已写盘图片；目录被清则重写。
+                    path = self._write_image(token, data, ext)
+                if path is None:
+                    logger.warning("PDF 重排图片写入失败，降级为 alt 文字：%s", token)
+                    html_with_tokens = html_with_tokens.replace(
+                        token, "插图（图片写入失败）"
+                    )
+                    continue
+                url = "file:///" + str(path).replace("\\", "/")
+                html_with_tokens = html_with_tokens.replace(token, url)
+            self._full_html = html_with_tokens
         except Exception as exc:  # noqa: BLE001 - 兜底，保证阅读区不崩溃
             logger.warning("PDF 文字重排 HTML 构建失败: %s", exc)
             self._full_html = build_error_html(

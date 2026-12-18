@@ -1,14 +1,17 @@
-"""PDF 文字层抽取与流式重排 HTML 构建（P0 MVP）。
+"""PDF 文字层抽取与流式重排 HTML 构建（P0/P1）。
 
 本模块刻意不依赖 Qt，可在无 GUI 环境下单测。核心流程：
 
 1. :func:`has_text_layer` 判断全书是否存在可提取的文字层（扫描版返回 False）；
 2. :func:`extract_pdf_blocks` 逐页读取 ``page.get_text("dict")``，保留每个文本行的
-   字号与 bbox，供后续的标题识别与段落合并使用；
-3. :func:`build_reflow_html` 按字号中位数区分 h2/h3/正文，按垂直间距与句末标点
-   合并段落，跨页插入 ``<hr>``，最终输出带主题 CSS 的完整 HTML 字符串。
+   字号与 bbox，同时收集正文插图（type==1 图片块）及其 bbox；
+3. :func:`build_reflow_elements` 把文本行与图片块放进同一队列按页面坐标排序，
+   识别 h2/h3、合并段落、跨页插入 ``<hr>``，输出带图片占位符的完整 HTML，
+   由渲染器把占位符替换为本地 file:/// 图片地址。
+4. :func:`build_reflow_html` 是 P0 纯文字包装（不产出 img），保持既有行为不变。
 
-HTML 直接交给 ``QTextBrowser.setHtml()``，因此所有文本在输出前均经 ``html.escape``。
+HTML 直接交给 ``QTextBrowser.setHtml()``，因此所有文本在输出前均经 ``html.escape``；
+图片占位符在 escape 之后插入，不会被转义破坏。
 """
 
 from __future__ import annotations
@@ -22,12 +25,19 @@ from src.constants import THEME_DARK, THEME_LIGHT, THEME_SEPIA
 # 句末标点：出现这些字符时下一行强制另起段落。
 _SENTENCE_END = "。！？?!:：;；"
 
+# 极小的装饰性图片（分隔线、项目符号等）不进入正文流，避免满屏碎片图。
+_MIN_IMAGE_DIMENSION = 8
+
 _NO_TEXT_NOTICE = (
     '<div class="pdf-reflow-notice">'
     "该 PDF 没有可提取的文字层（扫描版），暂时无法进行文字流式重排。"
     "OCR 识别将在后续版本支持，当前请切回原版分页阅读。"
     "</div>"
 )
+
+# 图片占位符：%%OMNI_IMG_0%%；只含 % 与字母数字，html.escape 不会改动它。
+_IMAGE_TOKEN_PREFIX = "%%OMNI_IMG_"
+_IMAGE_TOKEN_SUFFIX = "%%"
 
 
 def _median(values: list[float]) -> float:
@@ -68,15 +78,18 @@ def has_text_layer(doc: Any) -> bool:
 
 
 def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
-    """抽取 PDF 每个文本块的行级信息。
+    """抽取 PDF 文本行与正文插图，保留页面坐标供图文混排。
 
-    只处理 ``type == 0`` 的文本块；块内每行把全部 span 的文本拼接起来，
-    跳过空白行。返回值保留了额外的 ``lines`` 字段（每行的 text/size/bbox），
-    供 :func:`build_reflow_html` 做精确的段落合并与标题识别。
+    只处理 ``type == 0`` 的文本块与 ``type == 1`` 的图片块。文本块内每行把
+    全部 span 的文本拼接起来，跳过空白行；每条记录（含块内 ``lines``）都带
+    ``kind="text"``。图片块产出独立条目，字段为 ``page/kind/image/ext/
+    width/height/bbox``。宽或高小于 :data:`_MIN_IMAGE_DIMENSION` 的图片视为
+    装饰性元素跳过。
 
     Returns:
-        ``[{"page": int, "text": str, "size": float, "bbox": tuple,
-        "lines": [...]}, ...]``；``page`` 为 0-indexed。
+        文本块 ``[{"page": int, "kind": "text", "text": str, "size": float,
+        "bbox": tuple, "lines": [...]}, ...]`` 与图片条目混合列表；
+        ``page`` 为 0-indexed。
     """
     blocks: list[dict[str, Any]] = []
     try:
@@ -88,10 +101,38 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
         page = doc[page_index]
         raw_blocks = (page.get_text("dict") or {}).get("blocks", [])
         for raw_block in raw_blocks:
-            if raw_block.get("type") != 0:
+            block_type = raw_block.get("type")
+            block_bbox = _line_bbox(raw_block, (0.0, 0.0, 0.0, 0.0))
+
+            # P1：正文插图（扫描页整页图由 has_text_layer 判定后不走此路径）。
+            if block_type == 1:
+                try:
+                    width = int(raw_block.get("width", 0))
+                    height = int(raw_block.get("height", 0))
+                except (TypeError, ValueError):
+                    continue
+                if width < _MIN_IMAGE_DIMENSION or height < _MIN_IMAGE_DIMENSION:
+                    continue
+                image = raw_block.get("image")
+                if not image:
+                    continue
+                ext = str(raw_block.get("ext") or "png")
+                blocks.append(
+                    {
+                        "page": page_index,
+                        "kind": "image",
+                        "image": image,
+                        "ext": ext,
+                        "width": width,
+                        "height": height,
+                        "bbox": block_bbox,
+                    }
+                )
                 continue
 
-            block_bbox = _line_bbox(raw_block, (0.0, 0.0, 0.0, 0.0))
+            if block_type != 0:
+                continue
+
             lines: list[dict[str, Any]] = []
             for raw_line in raw_block.get("lines", []):
                 text = "".join(
@@ -106,6 +147,7 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
                 ]
                 lines.append(
                     {
+                        "kind": "text",
                         "text": text,
                         "size": _median(sizes),
                         "bbox": _line_bbox(raw_line, block_bbox),
@@ -117,6 +159,7 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
             blocks.append(
                 {
                     "page": page_index,
+                    "kind": "text",
                     "text": "\n".join(line["text"] for line in lines),
                     "size": _median([line["size"] for line in lines]),
                     "bbox": block_bbox,
@@ -199,6 +242,16 @@ def _build_css(theme: str, font_family: str, font_size: int) -> str:
             border-top: 1px solid {border};
             margin: 2em 0;
         }}
+        .pdf-reflow-body img {{
+            max-width: 100%;
+            height: auto;
+            display: block;
+            margin: 1em auto;
+        }}
+        .pdf-reflow-figure {{
+            text-align: center;
+            margin: 1.2em 0;
+        }}
         .pdf-reflow-notice {{
             margin: 3em auto;
             padding: 1em 1.5em;
@@ -236,36 +289,79 @@ def build_error_html(
     return wrap_reflow_html(notice, font_family, font_size, theme)
 
 
-def build_reflow_html(
-    doc: Any, font_family: str, font_size: int, theme: str
-) -> str:
-    """把 PDF 文字层重组为流式 HTML。
+def _render_elements(elements: list[tuple[str, str]]) -> list[str]:
+    """把内部元素渲染为 HTML 片段；img 的占位符不经过 escape。"""
+    parts: list[str] = []
+    for tag, text in elements:
+        if tag == "hr":
+            parts.append("<hr>")
+        elif tag == "img":
+            parts.append(
+                '<div class="pdf-reflow-figure"><img src="'
+                + text
+                + '" alt="插图"></div>'
+            )
+        else:
+            parts.append(f"<{tag}>{html.escape(text)}</{tag}>")
+    return parts
 
-    无文字层（扫描版）时返回带 OCR 说明的提示页；有文字层时按字号中位数
-    识别 h2/h3，按行距与句末标点合并段落，跨页插入 ``<hr>``。
+
+def _build_reflow_content(
+    doc: Any,
+    font_family: str,
+    font_size: int,
+    theme: str,
+    *,
+    include_images: bool,
+) -> tuple[str, list[tuple[str, bytes, str]]]:
+    """图文混排核心逻辑。
+
+    Args:
+        include_images: False 时完全忽略图片块（P0 纯文字行为）。
+
+    Returns:
+        ``(html_with_placeholders, images)``；``images`` 元素为
+        ``(token, image_bytes, ext)``。
     """
     if not has_text_layer(doc):
-        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme)
+        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme), []
 
     blocks = extract_pdf_blocks(doc)
-    lines: list[dict[str, Any]] = []
+    queue: list[dict[str, Any]] = []
     for block in blocks:
+        if block.get("kind") == "image":
+            if include_images:
+                queue.append(
+                    {
+                        "kind": "image",
+                        "page": block["page"],
+                        "bbox": block["bbox"],
+                        "image": block["image"],
+                        "ext": block["ext"],
+                    }
+                )
+            continue
         for line in block.get("lines", []):
-            lines.append(
+            queue.append(
                 {
+                    "kind": "text",
                     "page": block["page"],
                     "text": line["text"],
                     "size": line["size"],
                     "bbox": line["bbox"],
                 }
             )
-    if not lines:
-        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme)
+    if not queue:
+        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme), []
 
-    lines.sort(key=lambda item: (item["page"], item["bbox"][1], item["bbox"][0]))
-    median_size = _median([item["size"] for item in lines])
+    # 文本行与图片按页面坐标统一排序，保证插图落在正确文字之间。
+    queue.sort(key=lambda item: (item["page"], item["bbox"][1], item["bbox"][0]))
+    median_size = _median(
+        [item["size"] for item in queue if item["kind"] == "text"]
+    )
 
     elements: list[tuple[str, str]] = []
+    images: list[tuple[str, bytes, str]] = []
     buffer: list[dict[str, Any]] = []
     last_page: Optional[int] = None
 
@@ -278,39 +374,69 @@ def build_reflow_html(
         elements.append(("p", text))
         buffer.clear()
 
-    for line in lines:
+    for item in queue:
         # 跨页：强制分段并插入横线（页间分隔）。
-        if last_page is not None and line["page"] != last_page:
+        if last_page is not None and item["page"] != last_page:
             flush()
             if not elements or elements[-1][0] != "hr":
                 elements.append(("hr", ""))
 
-        tag = _heading_tag(line["size"], median_size)
+        if item["kind"] == "image":
+            # 图片独占段落：先结束当前段落，再插入插图。
+            flush()
+            token = f"{_IMAGE_TOKEN_PREFIX}{len(images)}{_IMAGE_TOKEN_SUFFIX}"
+            elements.append(("img", token))
+            images.append((token, item["image"], item["ext"]))
+            last_page = item["page"]
+            continue
+
+        tag = _heading_tag(item["size"], median_size)
         if tag != "p":
             # 标题独占一行，不与前后正文合并。
             flush()
-            elements.append((tag, line["text"].strip()))
-            last_page = line["page"]
+            elements.append((tag, item["text"].strip()))
+            last_page = item["page"]
             continue
 
         if buffer:
             previous = buffer[-1]
-            gap = line["bbox"][1] - previous["bbox"][3]
+            gap = item["bbox"][1] - previous["bbox"][3]
             prev_h = previous["bbox"][3] - previous["bbox"][1]
-            cur_h = line["bbox"][3] - line["bbox"][1]
+            cur_h = item["bbox"][3] - item["bbox"][1]
             line_height = max(prev_h, cur_h, median_size * 1.2)
             if gap >= line_height * 0.6 or _ends_sentence(previous["text"]):
                 flush()
 
-        buffer.append(line)
-        last_page = line["page"]
+        buffer.append(item)
+        last_page = item["page"]
 
     flush()
+    return wrap_reflow_html("\n".join(_render_elements(elements)), font_family, font_size, theme), images
 
-    parts: list[str] = []
-    for tag, text in elements:
-        if tag == "hr":
-            parts.append("<hr>")
-        else:
-            parts.append(f"<{tag}>{html.escape(text)}</{tag}>")
-    return wrap_reflow_html("\n".join(parts), font_family, font_size, theme)
+
+def build_reflow_elements(
+    doc: Any,
+    file_path: str,
+    font_family: str,
+    font_size: int,
+    theme: str,
+) -> tuple[str, list[tuple[str, bytes, str]]]:
+    """构建带图片占位符的完整 HTML 与图片清单。
+
+    ``file_path`` 由渲染器传入，保留在接口中以便未来做图片去重/缓存；当前
+    占位符在单次文档内编号，不依赖文件路径。
+    """
+    _ = file_path  # 接口对称保留；当前实现不需要源文件路径。
+    return _build_reflow_content(
+        doc, font_family, font_size, theme, include_images=True
+    )
+
+
+def build_reflow_html(
+    doc: Any, font_family: str, font_size: int, theme: str
+) -> str:
+    """P0 纯文字包装：行为与图片功能加入前完全一致，不产出 ``<img>``。"""
+    html_with_tokens, _ = _build_reflow_content(
+        doc, font_family, font_size, theme, include_images=False
+    )
+    return html_with_tokens
