@@ -99,6 +99,22 @@ FONT_SIZE_MAX: int = 36
 CROP_CACHE_VERSION: int = 4
 
 # ============================================================
+# PDF 扫描页 OCR 缓存版本号
+# ============================================================
+# 每次 OCR 结果结构/聚合算法发生不兼容变更时必须自增；旧缓存文件名带版本号，
+# 版本变更后自然不再命中，避免把旧版错别字/错位结果喂回重排 HTML。
+# - v1: P2 初版（Tesseract image_to_data 行聚合 + 页级缓存）。
+OCR_CACHE_VERSION: int = 1
+
+# OCR 默认参数（可被 create_tesseract_ocr / PdfReflowRenderer 覆盖）
+OCR_DEFAULT_LANG: str = "chi_sim+eng"
+OCR_DEFAULT_DPI: int = 300
+OCR_BATCH_SIZE: int = 5
+OCR_LOW_CONF_THRESHOLD: float = 60.0
+OCR_MIN_CHARS: int = 20
+OCR_THUMB_DPI: int = 90
+
+# ============================================================
 # PDF 裁边常量
 # ============================================================
 CROP_WHITE_THRESHOLD: int = 240

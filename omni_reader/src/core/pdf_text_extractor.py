@@ -1,13 +1,15 @@
-"""PDF 文字层抽取与流式重排 HTML 构建（P0/P1）。
+"""PDF 文字层抽取与流式重排 HTML 构建（P0/P1/P2）。
 
 本模块刻意不依赖 Qt，可在无 GUI 环境下单测。核心流程：
 
-1. :func:`has_text_layer` 判断全书是否存在可提取的文字层（扫描版返回 False）；
+1. :func:`has_text_layer` 判断全书是否存在可提取的文字层；:func:`page_has_text_layer`
+   则在页级做同样判断，供 P2 页级分流使用；
 2. :func:`extract_pdf_blocks` 逐页读取 ``page.get_text("dict")``，保留每个文本行的
-   字号与 bbox，同时收集正文插图（type==1 图片块）及其 bbox；
-3. :func:`build_reflow_elements` 把文本行与图片块放进同一队列按页面坐标排序，
-   识别 h2/h3、合并段落、跨页插入 ``<hr>``，输出带图片占位符的完整 HTML，
-   由渲染器把占位符替换为本地 file:/// 图片地址。
+   字号与 bbox，同时收集正文插图（type==1 图片块）及其 bbox。无文字层的页面若注入
+   了 ``ocr_fn``，则调用 :func:`ocr_page_to_blocks` 把识别结果伪造成同 schema 文本块；
+3. :func:`build_reflow_elements` / :func:`build_reflow_elements_from_blocks` 把文本行、
+   图片块与识别质量提示放进同一队列按页面坐标排序，识别 h2/h3、合并段落、跨页插入
+   ``<hr>``，输出带图片占位符的完整 HTML，由渲染器把占位符替换为本地 file:/// 地址；
 4. :func:`build_reflow_html` 是 P0 纯文字包装（不产出 img），保持既有行为不变。
 
 HTML 直接交给 ``QTextBrowser.setHtml()``，因此所有文本在输出前均经 ``html.escape``；
@@ -17,10 +19,14 @@ HTML 直接交给 ``QTextBrowser.setHtml()``，因此所有文本在输出前均
 from __future__ import annotations
 
 import html
+import io
+import logging
 import statistics
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from src.constants import THEME_DARK, THEME_LIGHT, THEME_SEPIA
+
+logger = logging.getLogger(__name__)
 
 # 句末标点：出现这些字符时下一行强制另起段落。
 _SENTENCE_END = "。！？?!:：;；"
@@ -30,8 +36,8 @@ _MIN_IMAGE_DIMENSION = 8
 
 _NO_TEXT_NOTICE = (
     '<div class="pdf-reflow-notice">'
-    "该 PDF 没有可提取的文字层（扫描版），暂时无法进行文字流式重排。"
-    "OCR 识别将在后续版本支持，当前请切回原版分页阅读。"
+    "该 PDF 没有可提取的文字层（扫描版），当前未配置 OCR 引擎，"
+    "因此无法进行文字流式重排。请配置 OCR 引擎或切回原版分页阅读。"
     "</div>"
 )
 
@@ -56,6 +62,199 @@ def _line_bbox(raw: dict[str, Any], fallback: tuple[float, ...]) -> tuple[float,
     return fallback
 
 
+def _pixmap_to_pil(pixmap: Any) -> Any:
+    """把 fitz.Pixmap 转成 PIL.Image；CMYK 先转 RGB，保留 alpha。"""
+    from PIL import Image  # lazy：无 OCR 场景不需要导入 PIL
+
+    try:
+        import fitz
+
+        if pixmap.alpha:
+            if pixmap.colorspace and pixmap.colorspace.n > 3:
+                pixmap = fitz.Pixmap(fitz.csRGB, pixmap, False)
+            mode = "RGBA"
+        else:
+            if pixmap.colorspace and pixmap.colorspace.n > 3:
+                pixmap = fitz.Pixmap(fitz.csRGB, pixmap)
+            mode = "RGB"
+        return Image.frombytes(mode, (pixmap.width, pixmap.height), pixmap.samples)
+    except Exception:
+        # 最终兜底：让 OCR 实现自己尝试解析原始 bytes。
+        return Image.open(io.BytesIO(pixmap.tobytes("png"))).convert("RGB")
+
+
+def _image_bytes_to_pil(data: bytes) -> Any:
+    """把 PDF 嵌入图片字节转成 PIL.Image；PIL 失败时用 fitz 兜底。"""
+    from PIL import Image
+
+    try:
+        image = Image.open(io.BytesIO(data))
+        return image.convert("RGBA" if "A" in image.getbands() else "RGB")
+    except Exception:
+        import fitz
+
+        pixmap = fitz.Pixmap(data)
+        return _pixmap_to_pil(pixmap)
+
+
+def _ocr_source_and_scale(source: Any, dpi: int) -> tuple[Any, float, float, float, float]:
+    """统一 OCR 输入，返回 ``(PIL.Image, scale_x, scale_y, offset_x, offset_y)``。
+
+    scale/offset 把 OCR 返回的图片像素 bbox 映射回 PDF 页面坐标（pt），这样伪块
+    能与原生文本/插图块放进同一队列按 y 排序。
+    """
+    from PIL import Image
+
+    # fitz.Page：优先取覆盖 >85% 页面积的嵌入整页图，避免 300dpi 重渲染；
+    # 否则退回 page.get_pixmap(dpi=...)。
+    if hasattr(source, "get_pixmap") and hasattr(source, "get_images"):
+        page = source
+        try:
+            page_rect = page.rect
+            page_area = abs(page_rect.width * page_rect.height)
+            for info in page.get_images(full=True):
+                xref = info[0]
+                for rect in page.get_image_rects(xref):
+                    if page_area <= 0:
+                        break
+                    if abs(rect.width * rect.height) / page_area <= 0.85:
+                        continue
+                    import fitz
+
+                    pixmap = fitz.Pixmap(page.parent, xref)
+                    image = _pixmap_to_pil(pixmap)
+                    return (
+                        image,
+                        abs(rect.width) / max(1, image.width),
+                        abs(rect.height) / max(1, image.height),
+                        float(rect.x0),
+                        float(rect.y0),
+                    )
+        except Exception as exc:  # noqa: BLE001 - 嵌入图失败就退回整页渲染
+            logger.warning("读取扫描页嵌入图失败，改用整页渲染：%s", exc)
+
+        pixmap = page.get_pixmap(dpi=int(dpi), alpha=False)
+        image = _pixmap_to_pil(pixmap)
+        rect = page.rect
+        return (
+            image,
+            abs(rect.width) / max(1, image.width),
+            abs(rect.height) / max(1, image.height),
+            float(rect.x0),
+            float(rect.y0),
+        )
+
+    # fitz.Pixmap（duck typing，避免模块顶层 import fitz）。
+    if hasattr(source, "samples") and hasattr(source, "width") and hasattr(source, "height"):
+        image = _pixmap_to_pil(source)
+        scale = 72.0 / max(1, int(dpi))
+        return image, scale, scale, 0.0, 0.0
+
+    if isinstance(source, (bytes, bytearray)):
+        image = _image_bytes_to_pil(bytes(source))
+        scale = 72.0 / max(1, int(dpi))
+        return image, scale, scale, 0.0, 0.0
+
+    if isinstance(source, Image.Image):
+        scale = 72.0 / max(1, int(dpi))
+        return source, scale, scale, 0.0, 0.0
+
+    raise TypeError(f"不支持的 OCR 输入类型：{type(source)!r}")
+
+
+def _coerce_ocr_bbox(raw: Any) -> Optional[tuple[float, float, float, float]]:
+    """把 OCR 的 bbox 规范成 (left, top, right, bottom)；非法值返回 None。"""
+    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+        return None
+    try:
+        left, top, right, bottom = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+    except (TypeError, ValueError):
+        return None
+    if right < left:
+        left, right = right, left
+    if bottom < top:
+        top, bottom = bottom, top
+    return left, top, right, bottom
+
+
+def page_has_text_layer(page: Any, min_chars: int = 20) -> bool:
+    """单页是否有可提取文字层（去空白字符数 >= ``min_chars``）。"""
+    try:
+        text = page.get_text("text") or ""
+        return len("".join(text.split())) >= int(min_chars)
+    except Exception:
+        return False
+
+
+def ocr_page_to_blocks(
+    page_or_pixmap: Any,
+    ocr_fn: Callable[[Any], list[dict[str, Any]]],
+    *,
+    page: int = 0,
+    dpi: int = 300,
+) -> list[dict[str, Any]]:
+    """调用注入的 OCR 函数，把识别行伪造成与原生文本块同 schema 的块。
+
+    ``ocr_fn(image)`` 约定返回 ``[{"text": str, "bbox": (l,t,r,b), "conf": float,
+    "size"?: float}, ...]``；bbox 为图片像素坐标，本函数会映射回 PDF pt，并用
+    bbox 高度（未提供 size 时）推导字号。额外附带 ``conf`` 供低置信度兜底使用。
+    """
+    image, scale_x, scale_y, offset_x, offset_y = _ocr_source_and_scale(page_or_pixmap, dpi)
+    try:
+        raw_items = ocr_fn(image) or []
+    except Exception as exc:  # noqa: BLE001 - 单页 OCR 失败降级为该页空结果
+        logger.warning("第 %s 页 OCR 失败：%s", page + 1, exc)
+        return []
+
+    blocks: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "")
+        if not text.strip():
+            continue
+        raw_bbox = _coerce_ocr_bbox(item.get("bbox"))
+        if raw_bbox is None:
+            continue
+        left, top, right, bottom = raw_bbox
+        bbox = (
+            offset_x + left * scale_x,
+            offset_y + top * scale_y,
+            offset_x + right * scale_x,
+            offset_y + bottom * scale_y,
+        )
+        height = max(1.0, bbox[3] - bbox[1])
+        try:
+            size = float(item.get("size") or 0.0)
+        except (TypeError, ValueError):
+            size = 0.0
+        if size <= 0:
+            size = height
+        try:
+            conf = float(item.get("conf", 100.0))
+        except (TypeError, ValueError):
+            conf = 100.0
+        line = {
+            "kind": "text",
+            "text": text,
+            "size": size,
+            "bbox": bbox,
+            "conf": conf,
+        }
+        blocks.append(
+            {
+                "page": int(page),
+                "kind": "text",
+                "text": text,
+                "size": size,
+                "bbox": bbox,
+                "lines": [line],
+                "conf": conf,
+            }
+        )
+    return blocks
+
+
 def has_text_layer(doc: Any) -> bool:
     """判断 PDF 全书是否有可提取的文字层。
 
@@ -77,19 +276,30 @@ def has_text_layer(doc: Any) -> bool:
     return False
 
 
-def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
-    """抽取 PDF 文本行与正文插图，保留页面坐标供图文混排。
+def extract_pdf_blocks(
+    doc: Any,
+    ocr_fn: Optional[Callable[[Any], list[dict[str, Any]]]] = None,
+    ocr_dpi: int = 300,
+) -> list[dict[str, Any]]:
+    """抽取 PDF 文本行与正文插图，P2 起支持无文字层页的 OCR 伪块。
 
     只处理 ``type == 0`` 的文本块与 ``type == 1`` 的图片块。文本块内每行把
     全部 span 的文本拼接起来，跳过空白行；每条记录（含块内 ``lines``）都带
-    ``kind="text"``。图片块产出独立条目，字段为 ``page/kind/image/ext/
-    width/height/bbox``。宽或高小于 :data:`_MIN_IMAGE_DIMENSION` 的图片视为
-    装饰性元素跳过。
+    ``kind="text"``。宽或高小于 :data:`_MIN_IMAGE_DIMENSION` 的图片视为装饰性
+    元素跳过；覆盖页面积 >85% 的整页图（扫描页底图）一律不进正文流，避免 OCR
+    文字上再叠一张整页 img。
+
+    页级分流：:func:`page_has_text_layer` 为 True 的页走原生 ``get_text("dict")``；
+    为 False 且注入了 ``ocr_fn`` 的页调用 :func:`ocr_page_to_blocks` 产出同 schema
+    的文本块。全书级 :func:`has_text_layer` 不再阻止混合 PDF 中的扫描页。
+
+    Args:
+        doc: PyMuPDF Document。
+        ocr_fn: 可选的 OCR 函数，接口 ``ocr_fn(image) -> list[dict]``。
+        ocr_dpi: 无嵌入整页图时的整页渲染 DPI。
 
     Returns:
-        文本块 ``[{"page": int, "kind": "text", "text": str, "size": float,
-        "bbox": tuple, "lines": [...]}, ...]`` 与图片条目混合列表；
-        ``page`` 为 0-indexed。
+        文本块、OCR 伪块、图片条目的混合列表；``page`` 为 0-indexed。
     """
     blocks: list[dict[str, Any]] = []
     try:
@@ -99,12 +309,18 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
 
     for page_index in range(page_count):
         page = doc[page_index]
+        page_has_text = page_has_text_layer(page)
+        try:
+            page_rect = page.rect
+            page_area = abs(float(page_rect.width) * float(page_rect.height))
+        except Exception:
+            page_area = 0.0
+
         raw_blocks = (page.get_text("dict") or {}).get("blocks", [])
         for raw_block in raw_blocks:
             block_type = raw_block.get("type")
             block_bbox = _line_bbox(raw_block, (0.0, 0.0, 0.0, 0.0))
 
-            # P1：正文插图（扫描页整页图由 has_text_layer 判定后不走此路径）。
             if block_type == 1:
                 try:
                     width = int(raw_block.get("width", 0))
@@ -115,6 +331,12 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
                     continue
                 image = raw_block.get("image")
                 if not image:
+                    continue
+                # P2：扫描页整页底图不进正文流；它的内容交给 OCR 伪块表达。
+                block_area = abs(
+                    (block_bbox[2] - block_bbox[0]) * (block_bbox[3] - block_bbox[1])
+                )
+                if page_area > 0 and block_area / page_area > 0.85:
                     continue
                 ext = str(raw_block.get("ext") or "png")
                 blocks.append(
@@ -130,7 +352,7 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
                 )
                 continue
 
-            if block_type != 0:
+            if block_type != 0 or not page_has_text:
                 continue
 
             lines: list[dict[str, Any]] = []
@@ -165,6 +387,11 @@ def extract_pdf_blocks(doc: Any) -> list[dict[str, Any]]:
                     "bbox": block_bbox,
                     "lines": lines,
                 }
+            )
+
+        if not page_has_text and ocr_fn is not None:
+            blocks.extend(
+                ocr_page_to_blocks(page, ocr_fn, page=page_index, dpi=ocr_dpi)
             )
     return blocks
 
@@ -301,35 +528,38 @@ def _render_elements(elements: list[tuple[str, str]]) -> list[str]:
                 + text
                 + '" alt="插图"></div>'
             )
+        elif tag == "notice":
+            parts.append(
+                '<div class="pdf-reflow-notice">' + html.escape(text) + "</div>"
+            )
         else:
             parts.append(f"<{tag}>{html.escape(text)}</{tag}>")
     return parts
 
 
-def _build_reflow_content(
-    doc: Any,
+def _blocks_to_html(
+    blocks: list[dict[str, Any]],
     font_family: str,
     font_size: int,
     theme: str,
     *,
     include_images: bool,
+    notice_html: str = _NO_TEXT_NOTICE,
 ) -> tuple[str, list[tuple[str, bytes, str]]]:
-    """图文混排核心逻辑。
+    """把统一块队列渲染成带占位符的 HTML 与图片清单。
 
     Args:
         include_images: False 时完全忽略图片块（P0 纯文字行为）。
+        notice_html: 队列为空时展示的提示（扫描页缓存未就绪/无 OCR 引擎）。
 
     Returns:
         ``(html_with_placeholders, images)``；``images`` 元素为
         ``(token, image_bytes, ext)``。
     """
-    if not has_text_layer(doc):
-        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme), []
-
-    blocks = extract_pdf_blocks(doc)
     queue: list[dict[str, Any]] = []
     for block in blocks:
-        if block.get("kind") == "image":
+        kind = block.get("kind")
+        if kind == "image":
             if include_images:
                 queue.append(
                     {
@@ -340,6 +570,16 @@ def _build_reflow_content(
                         "ext": block["ext"],
                     }
                 )
+            continue
+        if kind == "notice":
+            queue.append(
+                {
+                    "kind": "notice",
+                    "page": block.get("page", 0),
+                    "bbox": block.get("bbox", (0.0, 0.0, 0.0, 0.0)),
+                    "text": str(block.get("text") or ""),
+                }
+            )
             continue
         for line in block.get("lines", []):
             queue.append(
@@ -352,9 +592,9 @@ def _build_reflow_content(
                 }
             )
     if not queue:
-        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme), []
+        return wrap_reflow_html(notice_html, font_family, font_size, theme), []
 
-    # 文本行与图片按页面坐标统一排序，保证插图落在正确文字之间。
+    # 文本行、插图与提示按页面坐标统一排序，保证插图落在正确文字之间。
     queue.sort(key=lambda item: (item["page"], item["bbox"][1], item["bbox"][0]))
     median_size = _median(
         [item["size"] for item in queue if item["kind"] == "text"]
@@ -382,7 +622,6 @@ def _build_reflow_content(
                 elements.append(("hr", ""))
 
         if item["kind"] == "image":
-            # 图片独占段落：先结束当前段落，再插入插图。
             flush()
             token = f"{_IMAGE_TOKEN_PREFIX}{len(images)}{_IMAGE_TOKEN_SUFFIX}"
             elements.append(("img", token))
@@ -390,9 +629,14 @@ def _build_reflow_content(
             last_page = item["page"]
             continue
 
+        if item["kind"] == "notice":
+            flush()
+            elements.append(("notice", item["text"]))
+            last_page = item["page"]
+            continue
+
         tag = _heading_tag(item["size"], median_size)
         if tag != "p":
-            # 标题独占一行，不与前后正文合并。
             flush()
             elements.append((tag, item["text"].strip()))
             last_page = item["page"]
@@ -411,7 +655,43 @@ def _build_reflow_content(
         last_page = item["page"]
 
     flush()
-    return wrap_reflow_html("\n".join(_render_elements(elements)), font_family, font_size, theme), images
+    return (
+        wrap_reflow_html("\n".join(_render_elements(elements)), font_family, font_size, theme),
+        images,
+    )
+
+
+def _build_reflow_content(
+    doc: Any,
+    font_family: str,
+    font_size: int,
+    theme: str,
+    *,
+    include_images: bool,
+) -> tuple[str, list[tuple[str, bytes, str]]]:
+    """从 Document 抽取块后交给 :func:`_blocks_to_html`。"""
+    if not has_text_layer(doc):
+        return wrap_reflow_html(_NO_TEXT_NOTICE, font_family, font_size, theme), []
+
+    blocks = extract_pdf_blocks(doc)
+    return _blocks_to_html(
+        blocks, font_family, font_size, theme, include_images=include_images
+    )
+
+
+def build_reflow_elements_from_blocks(
+    blocks: list[dict[str, Any]],
+    font_family: str,
+    font_size: int,
+    theme: str,
+) -> tuple[str, list[tuple[str, bytes, str]]]:
+    """P2：从已缓存的 OCR/原生块直接构建 HTML，不再触碰 Document。
+
+    set_font/set_theme 与后台增量刷新都走这里，避免重复 OCR。
+    """
+    return _blocks_to_html(
+        blocks, font_family, font_size, theme, include_images=True
+    )
 
 
 def build_reflow_elements(
