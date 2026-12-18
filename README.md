@@ -4,7 +4,7 @@
 [![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/PyQt6-6.7.1-41CD52?logo=qt&logoColor=white)](https://pypi.org/project/PyQt6/)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D4?logo=windows&logoColor=white)](#环境要求)
-[![Tests](https://img.shields.io/badge/tests-468%20passed-brightgreen)](#测试)
+[![Tests](https://img.shields.io/badge/tests-476%20passed-brightgreen)](#测试)
 
 > 版本 v1.3-dev | 更新 2026-12-02 | 状态 开发中
 
@@ -132,7 +132,7 @@ OmniReader Lite 是一款面向重度阅读者的桌面电子书阅读器。核�
     │   │   └── styles.py
     │   └── utils/
     │       ├── path_utils.py / crypto_utils.py / image_cache.py
-    ├── tests/                       # 22 个测试文件 / 468 项用例
+    ├── tests/                       # 23 个测试文件 / 476 项用例
     └── userdata/                    # 运行时数据（.gitignore 排除，不入库）
 ```
 
@@ -223,7 +223,7 @@ set QT_QPA_PLATFORM=offscreen
 venv\Scripts\python -m pytest tests/
 ```
 
-**当前测试状态**（2026-12-17 实测）：**22 个测试文件、468 项用例全部通过**。
+**当前测试状态**（2026-12-18 实测）：**23 个测试文件、476 项用例全部通过**。
 
 覆盖重点：翻页一致性（整行翻页 / 半行遮罩 / 混合 PDF）、逐页裁边与噪点过滤、EPUB 图片管线、MOBI/AZW3 转换、Markdown 渲染、标注存储与导出、扫描件文字加深。
 

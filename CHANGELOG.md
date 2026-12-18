@@ -14,6 +14,8 @@
 
 ### 修复
 
+- **白边裁不掉（INC-31）：扫描页左/右缘浅色纸底被当成正文**：《地缘看世界》p145/p146/p147 等页正文相对页面缩进，左侧是灰度 230~245 的泛黄纸底/装订阴影带，每列 `<240` 像素数远超密度阈值却被判为内容，裁边起点锁死在页边、白边整条不裁。修复：`CropWorker._compute_page_crop` 的**左右缘**增加"暗度占比"判定——候选列须 `cnt(<200)/cnt(<240) >= 0.08` 才认定为正文，占比不足判为纸底带跳过；上/下缘与 INC-29 宽度护栏不变。新增常量 `CROP_EDGE_INK_ANCHOR=200` / `CROP_EDGE_INK_RATIO=0.08`，缓存版本 3→4。实测 crop_left：p145 1→180、p146 0→240、p147 0→178，全书 359 页零误伤。新增 `tests/test_crop_edge_ink.py` 8 项，全量 476/476。已知边界：灰度 200~210 极淡墨正文可能被误判为纸底。
+
 - **渲染崩溃（INC-29）：退化裁边导致 GB 级位图分配失败**：`CropWorker._compute_page_crop` 对“几乎空白但边缘有线段”的页面误判内容边界（如《地缘看世界》第 96 页，1812pt 页宽只剩 8pt），`zoom = 渲染宽度 / 裁边宽度` 被放大到 225 倍，`get_pixmap` 申请 1.09GB 位图，`scaled` 分配失败返回 null QImage，`qimage_to_gray_array` 取 `constBits()` 得 None 后抛 AttributeError 中断滚动渲染。修复：① 裁边增**宽度轴**合理性护栏 `CROP_MIN_KEEP_WIDTH_RATIO=0.3`（保留率过低则放弃该页横向裁边；高度轴不加，避免误伤空白底边裁剪）；② 渲染前像素估算上限 `MAX_RENDER_HEIGHT_PX=12000` / `MAX_RENDER_PIXELS=32_000_000`，超限退回整页；③ `qimage_to_gray_array` 空图兜底、增强分支回退 RGB；④ `_render_visible_pages` 单页异常隔离；⑤ `CROP_CACHE_VERSION` 2→3。新增 `tests/test_crop_sanity_and_render_guard.py` 9 项，全量 468/468。
 
 - **PDF 裁边 A+B（边缘孤立噪点过滤 + 逐页/全局安全网）**：
